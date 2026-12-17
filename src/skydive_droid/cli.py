@@ -80,6 +80,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     load_dotenv()
     if args.whisper_lang:
         os.environ["SKYDIVE_WHISPER_LANG"] = args.whisper_lang
+    if args.whisper_model == "turbo":
+        turbo_dir = EXTERNAL_MODELS_DIR / "whisper-mlx" / "whisper-large-v3-turbo"
+        os.environ["SKYDIVE_WHISPER_MLX_PATH"] = (
+            str(turbo_dir) if turbo_dir.exists() else "mlx-community/whisper-large-v3-turbo"
+        )
+    elif args.whisper_model == "small.en":
+        small_dir = EXTERNAL_MODELS_DIR / "whisper-mlx" / "whisper-small.en-mlx"
+        os.environ["SKYDIVE_WHISPER_MLX_PATH"] = (
+            str(small_dir) if small_dir.exists() else "mlx-community/whisper-small.en-mlx"
+        )
     host = args.host or os.getenv("SICO_SERVER_HOST", "0.0.0.0")
     port = args.port or int(os.getenv("SICO_SERVER_PORT", "8765"))
     app = create_app(
@@ -140,7 +150,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--auth-token", default=None)
     p_serve.add_argument("--max-steps", type=int, default=25)
     p_serve.add_argument("--no-safety", action="store_true", help="Disable sensitive-action confirmation gate")
-    p_serve.add_argument("--whisper-lang", default=None, help="Optional fixed Whisper language (e.g. en, zh)")
+    p_serve.add_argument(
+        "--whisper-model",
+        choices=["small.en", "turbo"],
+        default="small.en",
+        help="Local MLX Whisper model (small.en ~205ms English-only, turbo ~890ms)",
+    )
+    p_serve.add_argument("--whisper-lang", default="en", help="Whisper language (default: en)")
     p_serve.set_defaults(func=_cmd_serve)
 
     p_adb = sub.add_parser("adb-run", help="Test Sico-GUI against your S24+ via USB/Wireless ADB")

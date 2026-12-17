@@ -24,8 +24,9 @@ import numpy as np
 
 logger = logging.getLogger("skydive_droid.stt")
 
-DEFAULT_MLX_WHISPER_REPO = "mlx-community/whisper-large-v3-turbo"
-DEFAULT_MLX_SSD_PATH = Path("/Volumes/Samsung/models/whisper-mlx/whisper-large-v3-turbo")
+DEFAULT_MLX_WHISPER_REPO = "mlx-community/whisper-small.en-mlx"
+DEFAULT_MLX_SSD_PATH = Path("/Volumes/Samsung/models/whisper-mlx/whisper-small.en-mlx")
+MLX_TURBO_SSD_PATH = Path("/Volumes/Samsung/models/whisper-mlx/whisper-large-v3-turbo")
 DEFAULT_CPU_WHISPER_MODEL = "base"
 DEFAULT_CPU_SSD_DIR = Path("/Volumes/Samsung/models/whisper")
 
@@ -101,6 +102,8 @@ def default_mlx_model_path() -> str:
         return env_path
     if DEFAULT_MLX_SSD_PATH.exists():
         return str(DEFAULT_MLX_SSD_PATH)
+    if MLX_TURBO_SSD_PATH.exists():
+        return str(MLX_TURBO_SSD_PATH)
     return DEFAULT_MLX_WHISPER_REPO
 
 
@@ -132,8 +135,8 @@ class LocalWhisperSTT:
         ).strip()
         self.download_root = download_root or default_whisper_dir()
         self.mlx_model_path = (mlx_model_path or default_mlx_model_path()).strip()
-        env_lang = os.getenv("SKYDIVE_WHISPER_LANG", "").strip()
-        self.language = language if language is not None else (env_lang or None)
+        env_lang = os.getenv("SKYDIVE_WHISPER_LANG", "en").strip()
+        self.language = language if language is not None else (env_lang or "en")
         self.prefer_mlx = prefer_mlx and os.getenv("SKYDIVE_WHISPER_BACKEND", "mlx").lower() != "cpu"
 
         self._backend: str | None = None  # "mlx" | "cpu"
@@ -244,7 +247,7 @@ class LocalWhisperSTT:
             axis=-2,
         ).astype(mx.float16)
         opts = DecodingOptions(
-            language=self.language,
+            language=self.language or "en",
             fp16=True,
             temperature=0.0,
             without_timestamps=True,
