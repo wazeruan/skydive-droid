@@ -14,8 +14,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Floating Skydive-style top control bar + Guardian confirmation card + tap ripple indicator.
- * Uses TYPE_ACCESSIBILITY_OVERLAY directly from SkydiveAccessibilityService.
+ * Floating Skydive-style top control bar + Fold/Unfold compact chip + Guardian confirmation card
+ * + tap ripple indicator. Uses TYPE_ACCESSIBILITY_OVERLAY directly from SkydiveAccessibilityService.
  */
 class OverlayController(
     private val context: Context,
@@ -27,12 +27,16 @@ class OverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var rootView: LinearLayout? = null
+    private var windowParams: WindowManager.LayoutParams? = null
+    private var topRow: LinearLayout? = null
+    private var foldedChip: Button? = null
     private var statusText: TextView? = null
     private var micBtn: Button? = null
     private var confirmRow: LinearLayout? = null
     private var confirmLabel: TextView? = null
     private var activeConfirmId: String? = null
     private var tapDot: View? = null
+    private var folded: Boolean = false
 
     fun isShowing(): Boolean = rootView != null
 
@@ -40,10 +44,11 @@ class OverlayController(
         mainHandler.post {
             if (rootView != null) return@post
             val dp = context.resources.displayMetrics.density
+            folded = false
 
             val container = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding((12 * dp).toInt(), (8 * dp).toInt(), (12 * dp).toInt(), (8 * dp).toInt())
+                setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
                 background = GradientDrawable().apply {
                     setColor(Color.parseColor("#E60F172A"))
                     cornerRadius = 22 * dp
@@ -51,10 +56,29 @@ class OverlayController(
                 }
             }
 
-            val topRow = LinearLayout(context).apply {
+            // Compact folded chip (hidden while expanded)
+            val chip = Button(context).apply {
+                text = "● Skydive"
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                background = pillDrawable(Color.parseColor("#1E293B"), 16 * dp)
+                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                visibility = View.GONE
+                setOnClickListener { setFolded(false) }
+            }
+            foldedChip = chip
+            container.addView(chip)
+
+            // Full expanded top row
+            val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
+            topRow = row
 
             val status = TextView(context).apply {
                 text = "SkydiveDroid ready"
@@ -67,20 +91,28 @@ class OverlayController(
 
             val mic = Button(context).apply {
                 text = "Mic"
-                textSize = 12f
+                textSize = 11f
                 setTextColor(Color.WHITE)
                 background = pillDrawable(Color.parseColor("#2563EB"), 14 * dp)
                 setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
                 setOnClickListener { onToggleMic() }
             }
             micBtn = mic
 
             val stop = Button(context).apply {
                 text = "STOP"
-                textSize = 12f
+                textSize = 11f
                 setTextColor(Color.WHITE)
                 background = pillDrawable(Color.parseColor("#DC2626"), 14 * dp)
                 setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -88,10 +120,28 @@ class OverlayController(
                 setOnClickListener { onStop() }
             }
 
-            topRow.addView(status)
-            topRow.addView(mic)
-            topRow.addView(stop)
-            container.addView(topRow)
+            val foldBtn = Button(context).apply {
+                text = "—"
+                textSize = 12f
+                setTextColor(Color.WHITE)
+                background = pillDrawable(Color.parseColor("#475569"), 14 * dp)
+                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = (6 * dp).toInt() }
+                setOnClickListener { setFolded(true) }
+            }
+
+            row.addView(status)
+            row.addView(mic)
+            row.addView(stop)
+            row.addView(foldBtn)
+            container.addView(row)
 
             // Guardian confirmation bar (hidden until sensitive action triggers)
             val cRow = LinearLayout(context).apply {
@@ -112,6 +162,8 @@ class OverlayController(
                 textSize = 11f
                 setTextColor(Color.WHITE)
                 background = pillDrawable(Color.parseColor("#16A34A"), 12 * dp)
+                minHeight = 0
+                minimumHeight = 0
                 setOnClickListener {
                     val cid = activeConfirmId ?: return@setOnClickListener
                     hideConfirm()
@@ -123,6 +175,8 @@ class OverlayController(
                 textSize = 11f
                 setTextColor(Color.WHITE)
                 background = pillDrawable(Color.parseColor("#64748B"), 12 * dp)
+                minHeight = 0
+                minimumHeight = 0
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -154,7 +208,38 @@ class OverlayController(
             runCatching {
                 wm.addView(container, params)
                 rootView = container
+                windowParams = params
             }
+        }
+    }
+
+    fun setFolded(collapse: Boolean) {
+        mainHandler.post {
+            val root = rootView ?: return@post
+            val params = windowParams ?: return@post
+            val dp = context.resources.displayMetrics.density
+            folded = collapse
+
+            if (collapse) {
+                topRow?.visibility = View.GONE
+                confirmRow?.visibility = View.GONE
+                foldedChip?.visibility = View.VISIBLE
+                root.setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
+                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.gravity = Gravity.TOP or Gravity.END
+                params.x = (10 * dp).toInt()
+            } else {
+                foldedChip?.visibility = View.GONE
+                topRow?.visibility = View.VISIBLE
+                if (activeConfirmId != null) {
+                    confirmRow?.visibility = View.VISIBLE
+                }
+                root.setPadding((10 * dp).toInt(), (7 * dp).toInt(), (10 * dp).toInt(), (7 * dp).toInt())
+                params.width = WindowManager.LayoutParams.MATCH_PARENT
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                params.x = 0
+            }
+            runCatching { wm.updateViewLayout(root, params) }
         }
     }
 
@@ -162,6 +247,7 @@ class OverlayController(
         mainHandler.post {
             rootView?.let { runCatching { wm.removeView(it) } }
             rootView = null
+            windowParams = null
             tapDot?.let { runCatching { wm.removeView(it) } }
             tapDot = null
         }
@@ -171,7 +257,8 @@ class OverlayController(
         mainHandler.post {
             statusText?.text = message
             if (micActive != null) {
-                micBtn?.text = if (micActive) "Listening" else "Mic"
+                micBtn?.text = if (micActive) "LIVE" else "Mic"
+                foldedChip?.text = if (micActive) "🟢 Skydive" else "● Skydive"
             }
         }
     }
@@ -180,6 +267,10 @@ class OverlayController(
         mainHandler.post {
             activeConfirmId = confirmId
             confirmLabel?.text = "Confirm [$category]: $label"
+            // Auto-unfold so user never misses a Guardian confirmation prompt
+            if (folded) {
+                setFolded(false)
+            }
             confirmRow?.visibility = View.VISIBLE
         }
     }
