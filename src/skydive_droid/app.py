@@ -1,22 +1,31 @@
-"""FastAPI WebSocket server bridging the Android SkydiveDroid app to local Sico-GUI-4B/9B.
+"""FastAPI WebSocket server bridging continuous Android video stream -> local Sico-GUI-4B/9B.
 
-Design highlight: the WebSocket receive loop runs concurrently with a single
-background inference task fed by a size-1 latest-frame overwrite slot. That way
-spoken `stop`, `pause`, `steer`, and `confirm` messages are processed instantly
-even while Sico-GUI inference is mid-flight.
+Streaming architecture (Skydive-style):
+- Android streams continuous binary JPEG frames (`SKDR` header + JPEG) at 10-30 FPS
+  over the WebSocket alongside lightweight JSON control & UI-node updates.
+- Server writes every incoming frame into an `AsyncLatestFrameMailbox` (size-1
+  drop-oldest overwrite slot) so capture FPS never builds up a queue.
+- A concurrent inference worker continuously grabs the freshest frame whenever a
+  goal is active, runs Sico-GUI, checks goal-version fencing & GuardianGate, and
+  emits actions immediately—while spoken `stop`/`steer`/`confirm` messages arrive
+  with zero delay on the same WebSocket.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
+import json
 import os
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
+from skydive_droid.mailbox import AsyncLatestFrameMailbox, StreamFrame, decode_binary_frame
 from skydive_droid.model_client import (
     DEFAULT_LOCAL_MODEL_URL,
     DEFAULT_MODEL_NAME,
@@ -42,8 +51,8 @@ MOBILE_TEST_HTML = """<!doctype html>
 </head>
 <body>
   <div class="card">
-    <h1>SkydiveDroid Mac M4 Server</h1>
-    <p>WebSocket endpoint for the Samsung S24+ companion app: <code>/ws/agent</code></p>
+    <h1>SkydiveDroid Mac M4 Streaming Server</h1>
+    <p>Continuous binary video + JSON WebSocket endpoint: <code>/ws/agent</code></p>
     <p id="status">Checking local Sico-GUI model server...</p>
     <pre id="health"></pre>
   </div>
@@ -51,7 +60,7 @@ MOBILE_TEST_HTML = """<!doctype html>
     fetch('/health').then(r => r.json()).then(d => {
       const ok = d.model && d.model.local_ok;
       document.getElementById('status').innerHTML = ok
-        ? '<span class="ok">● Local Sico-GUI model READY</span>'
+        ? '<span class="ok">● Local Sico-GUI model READY (Streaming mode)</span>'
         : '<span class="bad">● Local llama-server offline (run: skydive-droid start-model)</span>';
       document.getElementById('health').textContent = JSON.stringify(d, null, 2);
     });
@@ -66,6 +75,7 @@ def create_app(
     auth_token: str | None = None,
     max_steps: int = 25,
     safety_enabled: bool = True,
+    action_settle_ms: float = 250.0,
 ) -> FastAPI:
     token_expected = (
         auth_token if auth_token is not None else os.getenv("SKYDIVE_AUTH_TOKEN", "").strip()
@@ -85,7 +95,7 @@ def create_app(
         if owns_client:
             await client.aclose()
 
-    app = FastAPI(title="SkydiveDroid Mac M4 Server", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="SkydiveDroid Mac M4 Streaming Server", version="0.2.0", lifespan=lifespan)
     app.state.model_client = client
 
     @app.get("/", response_class=HTMLResponse)
@@ -97,6 +107,7 @@ def create_app(
         model_health = await client.health()
         return {
             "status": "ok",
+            "mode": "continuous_stream",
             "auth_required": bool(token_expected),
             "safety_enabled": safety_enabled,
             "model": model_health,
@@ -114,40 +125,68 @@ def create_app(
             max_steps=max_steps,
             safety_enabled=safety_enabled,
         )
+        mailbox = AsyncLatestFrameMailbox()
+        active_event = asyncio.Event()
         send_lock = asyncio.Lock()
+        latest_ui_nodes: list[dict[str, Any]] = []
+        frame_seq = 0
+        closed = False
 
         async def send_event(evt: dict[str, Any]) -> None:
             async with send_lock:
                 await ws.send_json(evt)
 
-        # Size-1 latest-frame overwrite slot so incoming stop/steer is never blocked by inference
-        latest_frame: dict[str, Any] | None = None
-        frame_event = asyncio.Event()
-        closed = False
-
         async def inference_worker() -> None:
-            nonlocal latest_frame
             while not closed:
-                await frame_event.wait()
-                frame_event.clear()
-                if closed:
-                    break
-                payload = latest_frame
-                latest_frame = None
-                if payload is None:
+                # Wait until there is an active unpaused goal with no pending confirmation
+                if (
+                    session.stopped
+                    or session.paused
+                    or not session.goal
+                    or session.pending_confirm is not None
+                ):
+                    active_event.clear()
+                    await active_event.wait()
+                    if closed:
+                        break
                     continue
+
+                frame = await mailbox.take(timeout=0.5)
+                if closed or frame is None:
+                    continue
+                if (
+                    session.stopped
+                    or session.paused
+                    or not session.goal
+                    or session.pending_confirm is not None
+                ):
+                    continue
+
                 try:
                     events = await session.process_frame(
-                        screenshot_b64=str(payload.get("image_b64") or ""),
-                        screen_width=int(payload.get("width") or 1080),
-                        screen_height=int(payload.get("height") or 2340),
-                        ui_nodes=payload.get("ui_nodes") or [],
-                        image_format=str(payload.get("format") or "jpeg"),
+                        screenshot_b64=frame.to_base64(),
+                        screen_width=frame.width,
+                        screen_height=frame.height,
+                        ui_nodes=latest_ui_nodes,
+                        image_format=frame.image_format,
                     )
+                    st = mailbox.stats()
+                    dispatched_action = False
                     for evt in events:
                         if closed:
                             break
+                        if evt.get("type") == "telemetry":
+                            evt["frame_seq"] = frame.seq
+                            evt["frame_age_ms"] = round(frame.age_ms, 1)
+                            evt["frames_dropped"] = st.dropped
+                            evt["capture_fps"] = round(st.capture_fps, 1)
+                        elif evt.get("type") == "action":
+                            dispatched_action = True
                         await send_event(evt)
+
+                    # Brief settle window after dispatching a tap/swipe so the stream refreshes
+                    if dispatched_action and action_settle_ms > 0 and not closed:
+                        await asyncio.sleep(action_settle_ms / 1000.0)
                 except Exception as exc:
                     if closed:
                         break
@@ -157,44 +196,109 @@ def create_app(
                         break
 
         worker_task = asyncio.create_task(inference_worker())
-        await send_event({"type": "ready", "safety_enabled": safety_enabled, "max_steps": max_steps})
+        await send_event(
+            {
+                "type": "ready",
+                "mode": "continuous_stream",
+                "binary_protocol": "SKDR",
+                "safety_enabled": safety_enabled,
+                "max_steps": max_steps,
+            }
+        )
 
         try:
             while True:
-                msg = await ws.receive_json()
-                mtype = str(msg.get("type") or "").strip().lower()
+                raw_msg = await ws.receive()
+                if raw_msg.get("type") == "websocket.disconnect":
+                    break
 
+                # Binary video frame from continuous Android MediaProjection stream
+                bdata = raw_msg.get("bytes")
+                if bdata is not None:
+                    frame_seq += 1
+                    try:
+                        frame = decode_binary_frame(bdata, seq=frame_seq)
+                        mailbox.put(frame)
+                    except ValueError as exc:
+                        await send_event({"type": "error", "message": str(exc)})
+                    continue
+
+                # JSON control message (or legacy JSON frame)
+                text_data = raw_msg.get("text")
+                if text_data is None:
+                    continue
+                try:
+                    msg = json.loads(text_data)
+                except json.JSONDecodeError:
+                    await send_event({"type": "error", "message": "Invalid JSON message"})
+                    continue
+
+                mtype = str(msg.get("type") or "").strip().lower()
                 if mtype == "ping":
                     await send_event({"type": "pong"})
+                elif mtype == "ui_nodes":
+                    nodes = msg.get("ui_nodes")
+                    if isinstance(nodes, list):
+                        latest_ui_nodes = nodes
                 elif mtype == "set_goal":
                     evt = session.set_goal(str(msg.get("goal") or ""))
                     await send_event(evt)
+                    if session.goal and not session.paused:
+                        active_event.set()
                 elif mtype == "steer":
                     evt = session.steer(str(msg.get("text") or msg.get("goal") or ""))
                     await send_event(evt)
+                    if session.goal and not session.paused:
+                        active_event.set()
                 elif mtype == "pause":
+                    active_event.clear()
                     await send_event(session.pause())
                 elif mtype == "resume":
-                    await send_event(session.resume())
+                    evt = session.resume()
+                    await send_event(evt)
+                    if session.goal and not session.paused:
+                        active_event.set()
                 elif mtype == "stop":
-                    latest_frame = None
+                    active_event.clear()
+                    mailbox.clear_unread()
                     await send_event(session.stop())
                 elif mtype == "confirm":
                     cid = str(msg.get("confirm_id") or "")
                     approved = bool(msg.get("approved", False))
                     for evt in session.resolve_confirmation(cid, approved):
                         await send_event(evt)
+                    if approved and session.goal and not session.paused:
+                        active_event.set()
                 elif mtype == "frame":
-                    if msg.get("image_b64"):
-                        latest_frame = msg
-                        frame_event.set()
+                    # Backwards-compatible JSON base64 frame
+                    b64 = str(msg.get("image_b64") or "")
+                    if b64:
+                        if isinstance(msg.get("ui_nodes"), list):
+                            latest_ui_nodes = msg["ui_nodes"]
+                        frame_seq += 1
+                        try:
+                            jpeg_bytes = base64.b64decode(b64)
+                        except Exception:
+                            jpeg_bytes = b""
+                        if jpeg_bytes:
+                            mailbox.put(
+                                StreamFrame(
+                                    seq=frame_seq,
+                                    timestamp_ms=time.time() * 1000.0,
+                                    width=int(msg.get("width") or 1080),
+                                    height=int(msg.get("height") or 2340),
+                                    jpeg_bytes=jpeg_bytes,
+                                    image_format=str(msg.get("format") or "jpeg"),
+                                )
+                            )
                 else:
                     await send_event({"type": "error", "message": f"Unknown message type: {mtype}"})
         except WebSocketDisconnect:
             pass
         finally:
             closed = True
-            frame_event.set()
+            active_event.set()
+            mailbox.close()
             worker_task.cancel()
             try:
                 await worker_task

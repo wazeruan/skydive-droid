@@ -2,6 +2,8 @@ package com.skydivedroid.app
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class UiNodePayload(
     val text: String,
@@ -50,6 +52,24 @@ data class WireAction(
 }
 
 object Protocol {
+    private val MAGIC = byteArrayOf('S'.code.toByte(), 'K'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte())
+
+    /** Pack JPEG bytes into the 16-byte big-endian `SKDR` binary WebSocket frame. */
+    fun encodeBinaryFrame(
+        jpegBytes: ByteArray,
+        origWidth: Int,
+        origHeight: Int,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(16 + jpegBytes.size).order(ByteOrder.BIG_ENDIAN)
+        buf.put(MAGIC)
+        buf.putLong(timestampMs)
+        buf.putShort(origWidth.coerceIn(1, 65535).toShort())
+        buf.putShort(origHeight.coerceIn(1, 65535).toShort())
+        buf.put(jpegBytes)
+        return buf.array()
+    }
+
     fun setGoal(goal: String): String = JSONObject().apply {
         put("type", "set_goal")
         put("goal", goal)
@@ -68,6 +88,13 @@ object Protocol {
         put("type", "confirm")
         put("confirm_id", confirmId)
         put("approved", approved)
+    }.toString()
+
+    fun uiNodes(nodes: List<UiNodePayload>): String = JSONObject().apply {
+        put("type", "ui_nodes")
+        val arr = JSONArray()
+        nodes.forEach { arr.put(it.toJson()) }
+        put("ui_nodes", arr)
     }.toString()
 
     fun frame(

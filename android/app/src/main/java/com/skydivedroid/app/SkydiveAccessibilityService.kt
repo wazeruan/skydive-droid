@@ -2,6 +2,7 @@ package com.skydivedroid.app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -32,12 +33,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var overlay: OverlayController
     private lateinit var voice: VoiceEngine
+    @Volatile
     private var wsClient: AgentWebSocketClient? = null
 
+    @Volatile
     private var activeGoal = ""
+    @Volatile
     private var running = false
+    @Volatile
     private var waitingConfirm = false
     private var captureScheduled = false
+    private var lastUiPushMs: Long = 0L
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -60,7 +66,13 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Screen frames are captured on demand after each action/goal for bounded bandwidth.
+        // Push lightweight UI node tree updates for GuardianGate while live stream runs.
+        if (!running && !StreamForegroundService.isStreaming) return
+        val now = System.currentTimeMillis()
+        if (now - lastUiPushMs < 300L) return
+        lastUiPushMs = now
+        val nodes = collectUiNodes()
+        wsClient?.send(Protocol.uiNodes(nodes))
     }
 
     override fun onInterrupt() {
@@ -80,6 +92,17 @@ class SkydiveAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    /** Called continuously from StreamForegroundService's background capture thread. */
+    fun onStreamBinaryFrame(packet: ByteArray) {
+        wsClient?.sendBinary(packet)
+    }
+
+    fun onStreamStopped() {
+        if (::overlay.isInitialized) {
+            overlay.updateStatus("Live video stream stopped")
+        }
+    }
+
     fun startOverlayAndConnect() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val url = prefs.getString(KEY_WS_URL, "ws://100.64.0.1:8765/ws/agent").orEmpty()
@@ -90,9 +113,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
         wsClient?.disconnect()
         wsClient = AgentWebSocketClient(
             onConnected = {
-                overlay.updateStatus("Connected — tap Mic & speak", micActive = voice.isListening())
+                val streamTag = if (StreamForegroundService.isStreaming) "Live stream" else "Fallback capture"
                 voice.startListening()
-                overlay.updateStatus("Listening...", micActive = true)
+                overlay.updateStatus("$streamTag ready — speak!", micActive = true)
+                wsClient?.send(Protocol.uiNodes(collectUiNodes()))
             },
             onDisconnected = { reason ->
                 running = false
@@ -106,6 +130,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         stopSession()
         voice.stopListening()
         wsClient?.disconnect()
+        stopService(Intent(this, StreamForegroundService::class.java).setAction(StreamForegroundService.ACTION_STOP))
         overlay.hide()
     }
 
@@ -150,6 +175,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
         val isSteer = running && (low.startsWith("no ") || low.startsWith("wait ") || low.startsWith("instead"))
         waitingConfirm = false
         overlay.hideConfirm()
+        wsClient?.send(Protocol.uiNodes(collectUiNodes()))
         if (isSteer) {
             wsClient?.send(Protocol.steer(text))
             overlay.updateStatus("Steering: $text", micActive = true)
@@ -159,7 +185,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
             wsClient?.send(Protocol.setGoal(text))
             overlay.updateStatus("Goal: $text", micActive = true)
         }
-        scheduleNextFrameCapture(200L)
+        // Only pull a fallback screenshot if continuous MediaProjection stream is not active
+        if (!StreamForegroundService.isStreaming) {
+            scheduleFallbackCapture(200L)
+        }
     }
 
     private fun handleServerMessage(msg: JSONObject) {
@@ -175,8 +204,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
             "telemetry" -> {
                 val step = msg.optInt("step")
                 val ms = msg.optDouble("latency_ms", 0.0).toInt()
+                val fps = msg.optDouble("capture_fps", 0.0)
                 val act = msg.optString("action_type")
-                overlay.updateStatus("Step $step ($ms ms): $act", micActive = voice.isListening())
+                val fpsTag = if (fps > 0.0) " | ${"%.1f".format(fps)}fps" else ""
+                overlay.updateStatus("Step $step (${ms}ms$fpsTag): $act", micActive = voice.isListening())
             }
             "answer" -> {
                 running = false
@@ -204,18 +235,18 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun scheduleNextFrameCapture(delayMs: Long) {
-        if (!running || waitingConfirm || captureScheduled) return
+    private fun scheduleFallbackCapture(delayMs: Long) {
+        if (StreamForegroundService.isStreaming || !running || waitingConfirm || captureScheduled) return
         captureScheduled = true
         mainHandler.postDelayed({
             captureScheduled = false
-            if (running && !waitingConfirm) {
-                captureAndSendFrame()
+            if (!StreamForegroundService.isStreaming && running && !waitingConfirm) {
+                captureFallbackScreenshot()
             }
         }, delayMs)
     }
 
-    private fun captureAndSendFrame() {
+    private fun captureFallbackScreenshot() {
         val uiNodes = collectUiNodes()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
@@ -231,7 +262,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
                         ?.copy(Bitmap.Config.ARGB_8888, false)
                     hw.close()
                     if (swBmp == null) {
-                        scheduleNextFrameCapture(500L)
+                        scheduleFallbackCapture(500L)
                         return
                     }
                     val origW = swBmp.width
@@ -254,7 +285,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
                 override fun onFailure(errorCode: Int) {
                     overlay.updateStatus("Screenshot failed (code=$errorCode)")
-                    scheduleNextFrameCapture(800L)
+                    scheduleFallbackCapture(800L)
                 }
             },
         )
@@ -296,6 +327,13 @@ class SkydiveAccessibilityService : AccessibilityService() {
         return out
     }
 
+    private fun afterActionExecuted() {
+        wsClient?.send(Protocol.uiNodes(collectUiNodes()))
+        if (!StreamForegroundService.isStreaming) {
+            scheduleFallbackCapture(700L)
+        }
+    }
+
     private fun executeAction(act: WireAction) {
         val dm = resources.displayMetrics
         val sw = dm.widthPixels
@@ -303,33 +341,33 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
         when (act.actionType) {
             "click" -> {
-                val x = act.x ?: return scheduleNextFrameCapture(400L)
-                val y = act.y ?: return scheduleNextFrameCapture(400L)
+                val x = act.x ?: return afterActionExecuted()
+                val y = act.y ?: return afterActionExecuted()
                 overlay.flashTapIndicator(x, y)
-                dispatchTap(x.toFloat(), y.toFloat(), 60L) { scheduleNextFrameCapture(750L) }
+                dispatchTap(x.toFloat(), y.toFloat(), 60L) { afterActionExecuted() }
             }
             "double_tap" -> {
-                val x = (act.x ?: return scheduleNextFrameCapture(400L)).toFloat()
-                val y = (act.y ?: return scheduleNextFrameCapture(400L)).toFloat()
+                val x = (act.x ?: return afterActionExecuted()).toFloat()
+                val y = (act.y ?: return afterActionExecuted()).toFloat()
                 overlay.flashTapIndicator(x.toInt(), y.toInt())
                 dispatchTap(x, y, 50L) {
                     mainHandler.postDelayed({
-                        dispatchTap(x, y, 50L) { scheduleNextFrameCapture(750L) }
+                        dispatchTap(x, y, 50L) { afterActionExecuted() }
                     }, 90L)
                 }
             }
             "long_press" -> {
-                val x = (act.x ?: return scheduleNextFrameCapture(400L)).toFloat()
-                val y = (act.y ?: return scheduleNextFrameCapture(400L)).toFloat()
+                val x = (act.x ?: return afterActionExecuted()).toFloat()
+                val y = (act.y ?: return afterActionExecuted()).toFloat()
                 overlay.flashTapIndicator(x.toInt(), y.toInt())
-                dispatchTap(x, y, 650L) { scheduleNextFrameCapture(750L) }
+                dispatchTap(x, y, 650L) { afterActionExecuted() }
             }
             "drag" -> {
-                val x1 = (act.x ?: return scheduleNextFrameCapture(400L)).toFloat()
-                val y1 = (act.y ?: return scheduleNextFrameCapture(400L)).toFloat()
-                val x2 = (act.endX ?: return scheduleNextFrameCapture(400L)).toFloat()
-                val y2 = (act.endY ?: return scheduleNextFrameCapture(400L)).toFloat()
-                dispatchSwipe(x1, y1, x2, y2, 420L) { scheduleNextFrameCapture(750L) }
+                val x1 = (act.x ?: return afterActionExecuted()).toFloat()
+                val y1 = (act.y ?: return afterActionExecuted()).toFloat()
+                val x2 = (act.endX ?: return afterActionExecuted()).toFloat()
+                val y2 = (act.endY ?: return afterActionExecuted()).toFloat()
+                dispatchSwipe(x1, y1, x2, y2, 420L) { afterActionExecuted() }
             }
             "scroll" -> {
                 val cx = sw / 2f
@@ -340,29 +378,33 @@ class SkydiveAccessibilityService : AccessibilityService() {
                     "up" -> listOf(cx, cy - dy, cx, cy + dy)
                     "left" -> listOf(cx - dx, cy, cx + dx, cy)
                     "right" -> listOf(cx + dx, cy, cx - dx, cy)
-                    else -> listOf(cx, cy + dy, cx, cy - dy) // "down" -> swipe up
+                    else -> listOf(cx, cy + dy, cx, cy - dy)
                 }
-                dispatchSwipe(x1, y1, x2, y2, 300L) { scheduleNextFrameCapture(700L) }
+                dispatchSwipe(x1, y1, x2, y2, 300L) { afterActionExecuted() }
             }
             "input_text" -> {
                 inputTextToFocusedNode(act.text)
-                scheduleNextFrameCapture(650L)
+                afterActionExecuted()
             }
             "keyboard_enter" -> {
                 val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 focused?.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-                scheduleNextFrameCapture(700L)
+                afterActionExecuted()
             }
             "navigate_back" -> {
                 performGlobalAction(GLOBAL_ACTION_BACK)
-                scheduleNextFrameCapture(700L)
+                afterActionExecuted()
             }
             "navigate_home" -> {
                 performGlobalAction(GLOBAL_ACTION_HOME)
-                scheduleNextFrameCapture(750L)
+                afterActionExecuted()
             }
-            "wait" -> scheduleNextFrameCapture(1100L)
-            else -> scheduleNextFrameCapture(700L)
+            "wait" -> {
+                if (!StreamForegroundService.isStreaming) {
+                    scheduleFallbackCapture(1000L)
+                }
+            }
+            else -> afterActionExecuted()
         }
     }
 

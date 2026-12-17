@@ -1,9 +1,12 @@
 package com.skydivedroid.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.provider.Settings
 import android.widget.Button
@@ -24,6 +27,23 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { refreshStatus() }
 
+    private val streamPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == Activity.RESULT_OK && res.data != null) {
+            val svcIntent = Intent(this, StreamForegroundService::class.java).apply {
+                action = StreamForegroundService.ACTION_START
+                putExtra(StreamForegroundService.EXTRA_RESULT_CODE, res.resultCode)
+                putExtra(StreamForegroundService.EXTRA_RESULT_DATA, res.data)
+            }
+            ContextCompat.startForegroundService(this, svcIntent)
+            SkydiveAccessibilityService.instance?.startOverlayAndConnect()
+            moveTaskToBack(true)
+        } else {
+            statusView.text = "Screen stream permission declined."
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dp = resources.displayMetrics.density
@@ -36,12 +56,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "SkydiveDroid (Sico-GUI)"
+            text = "SkydiveDroid (Live Stream)"
             textSize = 22f
             setTextColor(Color.WHITE)
         }
         val subtitle = TextView(this).apply {
-            text = "Voice-controlled Android agent backed by your Mac M4"
+            text = "Continuous MediaProjection video stream + voice -> Mac M4 Sico-GUI"
             textSize = 14f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, (4 * dp).toInt(), 0, (18 * dp).toInt())
@@ -78,21 +98,21 @@ class MainActivity : AppCompatActivity() {
         }
 
         val btnStart = Button(this).apply {
-            text = "3. Launch Floating Skydive Pill"
+            text = "3. Start Live Video Stream & Skydive Pill"
             setOnClickListener {
                 savePrefs()
                 val svc = SkydiveAccessibilityService.instance
                 if (svc == null) {
                     statusView.text = "Enable Accessibility Service first (Step 2)."
-                } else {
-                    svc.startOverlayAndConnect()
-                    moveTaskToBack(true)
+                    return@setOnClickListener
                 }
+                val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                streamPermLauncher.launch(mpm.createScreenCaptureIntent())
             }
         }
 
         val btnHide = Button(this).apply {
-            text = "Stop & Hide Floating Pill"
+            text = "Stop Stream & Hide Pill"
             setOnClickListener { SkydiveAccessibilityService.instance?.hideOverlay() }
         }
 
@@ -124,9 +144,11 @@ class MainActivity : AppCompatActivity() {
         val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val axOk = SkydiveAccessibilityService.instance != null
+        val streamOk = StreamForegroundService.isStreaming
         statusView.text = buildString {
             append("Microphone: ${if (micOk) "OK" else "Not granted"}\n")
-            append("Accessibility Service: ${if (axOk) "ENABLED" else "Disabled"}")
+            append("Accessibility Service: ${if (axOk) "ENABLED" else "Disabled"}\n")
+            append("Live Video Stream: ${if (streamOk) "STREAMING" else "Stopped"}")
         }
     }
 }

@@ -8,6 +8,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -23,6 +24,7 @@ class AgentWebSocketClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
+    @Volatile
     private var webSocket: WebSocket? = null
     private var currentUrl: String = ""
     private var currentToken: String = ""
@@ -84,6 +86,18 @@ class AgentWebSocketClient(
     }
 
     fun send(payload: String): Boolean = webSocket?.send(payload) ?: false
+
+    /**
+     * Send a binary video frame with backpressure protection: if the outbound
+     * OkHttp queue already holds > 256 KB, drop this frame instead of building lag.
+     */
+    fun sendBinary(bytes: ByteArray): Boolean {
+        val ws = webSocket ?: return false
+        if (ws.queueSize() > 262_144L) {
+            return false
+        }
+        return ws.send(ByteString.of(*bytes))
+    }
 
     fun disconnect() {
         shouldReconnect = false

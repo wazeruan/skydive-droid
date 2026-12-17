@@ -7,10 +7,10 @@ Skydive-style **voice-controlled Android phone agent** combining a **thin native
 ```text
 Samsung Galaxy S24+ (android/)              Mac M4 Server (src/skydive_droid/)
 ┌────────────────────────────────┐          ┌──────────────────────────────────┐
-│ Floating Skydive Pill          │  WS/JSON │ FastAPI WebSocket (/ws/agent)    │
-│ • Android SpeechRecognizer     │ ───────▶ │ • Size-1 latest-frame overwrite  │
-│ • TTS + Echo Mute              │          │ • Goal-version fencing           │
-│ • takeScreenshot() + UI Tree   │ ◀─────── │ • GuardianGate (Pay/Send/Delete) │
+│ Floating Skydive Pill          │  Binary  │ FastAPI WebSocket (/ws/agent)    │
+│ • MediaProjection 12 FPS stream│ ─(SKDR)▶ │ • AsyncLatestFrameMailbox (cap 1)│
+│ • Android SpeechRecognizer/TTS │ ───────▶ │ • Goal-version fencing           │
+│ • UI Tree updates + Gestures   │ ◀─────── │ • GuardianGate (Pay/Send/Delete) │
 │ • Accessibility dispatchGesture│          │ • Official Sico-GUI prompt/parse │
 └────────────────────────────────┘          └───────────────┬──────────────────┘
                                                             │ OpenAI-compat HTTP
