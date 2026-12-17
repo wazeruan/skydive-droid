@@ -7,9 +7,11 @@ import base64
 import io
 import re
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image
 from rich.console import Console
@@ -28,8 +30,15 @@ class AdbScreenshot:
     height: int
 
 
+def _find_adb() -> str:
+    ext_adb = Path("/Volumes/Samsung/dev/android-sdk/platform-tools/adb")
+    if ext_adb.exists():
+        return str(ext_adb)
+    return shutil.which("adb") or "adb"
+
+
 def _adb_cmd(args: list[str], serial: str | None = None) -> list[str]:
-    base = ["adb"]
+    base = [_find_adb()]
     if serial:
         base.extend(["-s", serial])
     return base + args

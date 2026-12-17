@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import uvicorn
 from dotenv import load_dotenv
@@ -19,6 +20,7 @@ from skydive_droid.model_client import DEFAULT_LOCAL_MODEL_URL, DEFAULT_MODEL_NA
 
 console = Console()
 
+EXTERNAL_MODELS_DIR = Path("/Volumes/Samsung/models")
 HF_MODEL_PRESETS: dict[str, str] = {
     "4b": "bartowski/Sico-GUI-4B-GGUF:Q4_K_M",
     "4b-q8": "bartowski/Sico-GUI-4B-GGUF:Q8_0",
@@ -32,11 +34,24 @@ def _cmd_start_model(args: argparse.Namespace) -> int:
         console.print("[red]llama-server not found.[/red] Install with: `brew install llama.cpp`")
         return 1
 
-    hf_repo = args.hf or HF_MODEL_PRESETS[args.size]
+    env = os.environ.copy()
+    if EXTERNAL_MODELS_DIR.parent.exists():
+        cache_dir = EXTERNAL_MODELS_DIR / "llama-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        env.setdefault("LLAMA_CACHE", str(cache_dir))
+
+    local_gguf = EXTERNAL_MODELS_DIR / "sico-gui-4b" / "Sico-GUI-4B-Q4_K_M.gguf"
+    local_mmproj = EXTERNAL_MODELS_DIR / "sico-gui-4b" / "mmproj-Sico-GUI-4B-f16.gguf"
+
+    if not args.hf and args.size == "4b" and local_gguf.exists() and local_mmproj.exists():
+        model_args = ["-m", str(local_gguf), "--mmproj", str(local_mmproj)]
+    else:
+        hf_repo = args.hf or HF_MODEL_PRESETS[args.size]
+        model_args = ["-hf", hf_repo]
+
     cmd = [
         binary,
-        "-hf",
-        hf_repo,
+        *model_args,
         "--host",
         args.host,
         "--port",
@@ -50,7 +65,7 @@ def _cmd_start_model(args: argparse.Namespace) -> int:
     ]
     console.print(f"[bold]Starting local Sico-GUI on Apple Silicon Metal:[/bold]\n  {' '.join(cmd)}")
     try:
-        return subprocess.call(cmd)
+        return subprocess.call(cmd, env=env)
     except KeyboardInterrupt:
         return 0
 

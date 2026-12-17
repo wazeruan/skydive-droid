@@ -50,13 +50,22 @@ uv run skydive-droid adb-run --goal "Check my calendar for tomorrow" --execute
 
 ## 2. Build & Install the Android App on Samsung S24+
 
+### Option A — Build via CLI (all SDK/Gradle caches on `/Volumes/Samsung/dev`)
+```bash
+cd /Volumes/Samsung/Projects/skydive-droid
+./scripts/build_apk.sh
+/Volumes/Samsung/dev/android-sdk/platform-tools/adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+### Option B — Android Studio
 1. Open `/Volumes/Samsung/Projects/skydive-droid/android` in **Android Studio**.
 2. Connect your Samsung S24+ (USB debugging enabled) and click **Run**.
-3. In the **SkydiveDroid** app on your S24+:
-   - Enter your Mac’s Tailscale (or LAN) URL: `ws://<mac-tailscale-ip>:8765/ws/agent`
-   - Tap **1. Grant Microphone Permission**
-   - Tap **2. Enable SkydiveDroid Accessibility Service**
-   - Tap **3. Launch Floating Skydive Pill** (or add the **Skydive Voice** Quick Settings tile / map Samsung Good Lock RegiStar back-tap).
+
+### Setup on Your S24+
+- Enter your Mac’s Tailscale (or LAN) URL: `ws://<mac-tailscale-ip>:8765/ws/agent`
+- Tap **1. Grant Microphone Permission**
+- Tap **2. Enable SkydiveDroid Accessibility Service**
+- Tap **3. Start Live Video Stream & Skydive Pill** (or add the **Skydive Voice** Quick Settings tile / map Samsung Good Lock RegiStar back-tap).
 
 ## Safety
 - Sensitive actions (`Pay`, `Buy`, `Transfer`, `Send`, `Delete`, `Uninstall`, `Sign out`) pause automatically and display an **Approve / Cancel** confirmation bar on the floating overlay.
