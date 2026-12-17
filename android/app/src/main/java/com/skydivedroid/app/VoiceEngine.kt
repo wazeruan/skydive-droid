@@ -15,6 +15,7 @@ import java.util.Locale
 class VoiceEngine(
     private val context: Context,
     private val onTranscript: (text: String, isPartial: Boolean) -> Unit,
+    private val onReady: () -> Unit = {},
     private val onError: (String) -> Unit,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -91,7 +92,9 @@ class VoiceEngine(
         if (recognizer != null) return
         recognizer = SpeechRecognizer.createSpeechRecognizer(context.applicationContext).apply {
             setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onReadyForSpeech(params: Bundle?) {
+                    onReady()
+                }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
@@ -119,16 +122,27 @@ class VoiceEngine(
                     if (text.isNotEmpty() && System.currentTimeMillis() >= speakingUntilMs) {
                         onTranscript(text, false)
                     }
-                    restartIfStillListening(250L)
+                    restartIfStillListening(500L)
                 }
 
                 override fun onError(error: Int) {
-                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-                        listening = false
-                        onError("Microphone permission required")
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
+                        restartIfStillListening(600L)
                         return
                     }
-                    restartIfStillListening(450L)
+                    if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                        restartIfStillListening(1000L)
+                        return
+                    }
+                    listening = false
+                    val label = when (error) {
+                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Mic permission denied"
+                        SpeechRecognizer.ERROR_AUDIO -> "Audio capture error (check mic)"
+                        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech network error"
+                        SpeechRecognizer.ERROR_CLIENT -> "Speech client error"
+                        else -> "Speech error ($error) — tap Mic to retry"
+                    }
+                    onError(label)
                 }
             })
         }

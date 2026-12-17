@@ -24,9 +24,9 @@ class ScreenStreamController(
     private val mediaProjection: MediaProjection,
     private val onBinaryFrame: (ByteArray) -> Unit,
     private val onStopped: () -> Unit,
-    private val targetFps: Int = 12,
-    private val maxHeight: Int = 1280,
-    private val jpegQuality: Int = 72,
+    private val targetFps: Int = 5,
+    private val maxHeight: Int = 960,
+    private val jpegQuality: Int = 68,
 ) {
     private var thread: HandlerThread? = null
     private var handler: Handler? = null
@@ -35,8 +35,10 @@ class ScreenStreamController(
 
     private var lastEmitMs: Long = 0L
     private var lastFingerprint: Long = 0L
-    private val minIntervalMs: Long = (1000L / targetFps.coerceIn(1, 30))
-    private val keepaliveMs: Long = 1000L
+    private val minIntervalMs: Long = (1000L / targetFps.coerceIn(1, 15))
+    private val idleIntervalMs: Long = 1500L
+    private val keepaliveMs: Long = 2000L
+    private val baos = ByteArrayOutputStream(64 * 1024)
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -69,7 +71,9 @@ class ScreenStreamController(
             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
             try {
                 val now = System.currentTimeMillis()
-                if (now - lastEmitMs < minIntervalMs) {
+                val active = SkydiveAccessibilityService.instance?.isGoalActive() == true
+                val gateMs = if (active) minIntervalMs else idleIntervalMs
+                if (now - lastEmitMs < gateMs) {
                     return@setOnImageAvailableListener
                 }
                 val plane = img.planes[0]
@@ -90,7 +94,7 @@ class ScreenStreamController(
                     rawBmp
                 }
 
-                // Fast sampled pixel fingerprint to skip redundant static frames (<1 FPS keepalive)
+                // Fast sampled pixel fingerprint to skip redundant static frames
                 val fp = computeFingerprint(cropped)
                 if (fp == lastFingerprint && (now - lastEmitMs) < keepaliveMs) {
                     cropped.recycle()
@@ -99,7 +103,7 @@ class ScreenStreamController(
                 lastFingerprint = fp
                 lastEmitMs = now
 
-                val baos = ByteArrayOutputStream(48 * 1024)
+                baos.reset()
                 cropped.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
                 cropped.recycle()
 

@@ -61,15 +61,22 @@ class SkydiveAccessibilityService : AccessibilityService() {
         voice = VoiceEngine(
             context = this,
             onTranscript = { text, isPartial -> handleTranscript(text, isPartial) },
+            onReady = {
+                if (!running) {
+                    overlay.updateStatus("Mic LIVE — speak now!", micActive = true)
+                }
+            },
             onError = { err -> overlay.updateStatus("Voice: $err", micActive = false) },
         )
     }
 
+    fun isGoalActive(): Boolean = running
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        // Push lightweight UI node tree updates for GuardianGate while live stream runs.
-        if (!running && !StreamForegroundService.isStreaming) return
+        // Only push lightweight UI node tree updates when a goal is actively running (throttled 1s).
+        if (!running) return
         val now = System.currentTimeMillis()
-        if (now - lastUiPushMs < 300L) return
+        if (now - lastUiPushMs < 1000L) return
         lastUiPushMs = now
         val nodes = collectUiNodes()
         wsClient?.send(Protocol.uiNodes(nodes))

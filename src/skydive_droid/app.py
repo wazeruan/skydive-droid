@@ -17,6 +17,7 @@ import asyncio
 import base64
 import hmac
 import json
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -33,6 +34,10 @@ from skydive_droid.model_client import (
     SicoModelClient,
 )
 from skydive_droid.session import AgentSession
+
+logger = logging.getLogger("skydive_droid.ws")
+if not logger.handlers:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
 
 MOBILE_TEST_HTML = """<!doctype html>
 <html lang="en">
@@ -180,6 +185,16 @@ def create_app(
                             evt["frame_age_ms"] = round(frame.age_ms, 1)
                             evt["frames_dropped"] = st.dropped
                             evt["capture_fps"] = round(st.capture_fps, 1)
+                            logger.info(
+                                "Step %s (%sms, frame #%s age=%sms drop=%s) -> %s | %s",
+                                evt.get("step"),
+                                evt.get("latency_ms"),
+                                frame.seq,
+                                evt["frame_age_ms"],
+                                st.dropped,
+                                evt.get("action_type"),
+                                evt.get("summary", ""),
+                            )
                         elif evt.get("type") == "action":
                             dispatched_action = True
                         await send_event(evt)
@@ -241,12 +256,16 @@ def create_app(
                     if isinstance(nodes, list):
                         latest_ui_nodes = nodes
                 elif mtype == "set_goal":
-                    evt = session.set_goal(str(msg.get("goal") or ""))
+                    goal_str = str(msg.get("goal") or "")
+                    logger.info("Goal received: %r", goal_str)
+                    evt = session.set_goal(goal_str)
                     await send_event(evt)
                     if session.goal and not session.paused:
                         active_event.set()
                 elif mtype == "steer":
-                    evt = session.steer(str(msg.get("text") or msg.get("goal") or ""))
+                    steer_str = str(msg.get("text") or msg.get("goal") or "")
+                    logger.info("Steer received: %r", steer_str)
+                    evt = session.steer(steer_str)
                     await send_event(evt)
                     if session.goal and not session.paused:
                         active_event.set()
