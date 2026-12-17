@@ -288,7 +288,10 @@ def build_sico_messages(
     user_text = f"User Request: {goal}\n\nPrevious Steps:\n{history_block}"
     if ax_summary:
         user_text += f"\n\nVisible UI Hints:\n{ax_summary[:1200]}"
-    user_text += "\n\nCurrent Android screenshot is attached below. Output <think>, <summary>, and <tool_call>."
+    user_text += (
+        "\n\nCurrent Android screenshot is attached below. Output <think>, <summary>, and <tool_call>. "
+        "Keep <think> and <summary> very brief (under 10 words each) for low latency."
+    )
 
     return [
         {"role": "system", "content": SICO_SYSTEM_PROMPT},

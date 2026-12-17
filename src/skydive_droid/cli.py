@@ -58,8 +58,14 @@ def _cmd_start_model(args: argparse.Namespace) -> int:
         str(args.port),
         "-ngl",
         "99",
+        "-np",
+        "1",
         "-c",
         str(args.ctx),
+        "--cache-reuse",
+        "256",
+        "--image-max-tokens",
+        str(args.image_max_tokens),
         "--flash-attn",
         "on",
     ]
@@ -72,12 +78,15 @@ def _cmd_start_model(args: argparse.Namespace) -> int:
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     load_dotenv()
+    if args.whisper_lang:
+        os.environ["SKYDIVE_WHISPER_LANG"] = args.whisper_lang
     host = args.host or os.getenv("SICO_SERVER_HOST", "0.0.0.0")
     port = args.port or int(os.getenv("SICO_SERVER_PORT", "8765"))
     app = create_app(
         auth_token=args.auth_token,
         max_steps=args.max_steps,
         safety_enabled=not args.no_safety,
+        warmup_stt=True,
     )
     console.print(f"[bold green]SkydiveDroid server listening on ws://{host}:{port}/ws/agent[/bold green]")
     uvicorn.run(app, host=host, port=port, log_level="info")
@@ -121,7 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_model.add_argument("--hf", default=None, help="Custom Hugging Face GGUF spec (repo:quant)")
     p_model.add_argument("--host", default="127.0.0.1")
     p_model.add_argument("--port", type=int, default=8081)
-    p_model.add_argument("--ctx", type=int, default=16384)
+    p_model.add_argument("--ctx", type=int, default=4096)
+    p_model.add_argument("--image-max-tokens", type=int, default=768)
     p_model.set_defaults(func=_cmd_start_model)
 
     p_serve = sub.add_parser("serve", help="Start FastAPI WebSocket server for the Android app")
@@ -130,6 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--auth-token", default=None)
     p_serve.add_argument("--max-steps", type=int, default=25)
     p_serve.add_argument("--no-safety", action="store_true", help="Disable sensitive-action confirmation gate")
+    p_serve.add_argument("--whisper-lang", default=None, help="Optional fixed Whisper language (e.g. en, zh)")
     p_serve.set_defaults(func=_cmd_serve)
 
     p_adb = sub.add_parser("adb-run", help="Test Sico-GUI against your S24+ via USB/Wireless ADB")

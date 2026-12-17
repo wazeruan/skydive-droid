@@ -53,7 +53,7 @@ class SicoModelClient:
         fallback_url: str = "",
         fallback_api_key: str = "",
         fallback_model: str = "",
-        max_tokens: int = 256,
+        max_tokens: int = 160,
         temperature: float = 0.0,
         timeout: float = 45.0,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -78,17 +78,20 @@ class SicoModelClient:
         model: str,
         messages: list[dict[str, Any]],
         api_key: str = "",
+        cache_prompt: bool = False,
     ) -> tuple[str, int, int, float]:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
+        payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "stop": ["</tool_call>"],
         }
+        if cache_prompt:
+            payload["cache_prompt"] = True
         t0 = time.perf_counter()
         resp = await self._client.post(url, json=payload, headers=headers)
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -134,6 +137,7 @@ class SicoModelClient:
                 url=self.local_url,
                 model=self.model_name,
                 messages=messages,
+                cache_prompt=True,
             )
         except Exception as local_err:
             if not (self.fallback_url and self.fallback_model):

@@ -25,8 +25,8 @@ class ScreenStreamController(
     private val onBinaryFrame: (ByteArray) -> Unit,
     private val onStopped: () -> Unit,
     private val targetFps: Int = 5,
-    private val maxHeight: Int = 960,
-    private val jpegQuality: Int = 68,
+    private val maxHeight: Int = 720,
+    private val jpegQuality: Int = 65,
 ) {
     private var thread: HandlerThread? = null
     private var handler: Handler? = null

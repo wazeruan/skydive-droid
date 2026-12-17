@@ -109,7 +109,8 @@ def create_app(
     auth_token: str | None = None,
     max_steps: int = 25,
     safety_enabled: bool = True,
-    action_settle_ms: float = 250.0,
+    action_settle_ms: float = 180.0,
+    warmup_stt: bool = False,
 ) -> FastAPI:
     token_expected = (
         auth_token if auth_token is not None else os.getenv("SKYDIVE_AUTH_TOKEN", "").strip()
@@ -126,7 +127,26 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        async def _run_warmup() -> None:
+            try:
+                assert isinstance(stt, LocalWhisperSTT)
+                await stt.warmup()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("STT startup warmup failed (will retry on first utterance): %s", exc)
+
+        warmup_task: asyncio.Task[None] | None = None
+        if warmup_stt and isinstance(stt, LocalWhisperSTT):
+            warmup_task = asyncio.create_task(_run_warmup())
         yield
+        if warmup_task is not None:
+            if not warmup_task.done():
+                warmup_task.cancel()
+            try:
+                await warmup_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if owns_client:
             await client.aclose()
 
@@ -293,9 +313,10 @@ def create_app(
                         active_event.set()
 
                 logger.info(
-                    "Voice [%s] (%sms, %.2fs, media=%s, lang=%s): %r",
+                    "Voice [%s] (%sms via %s, %.2fs, media=%s, lang=%s): %r",
                     intent,
                     res.latency_ms,
+                    res.backend,
                     res.audio_seconds,
                     media_playing,
                     res.language,

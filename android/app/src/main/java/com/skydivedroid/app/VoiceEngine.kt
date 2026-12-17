@@ -42,7 +42,7 @@ class VoiceEngine(
         const val SAMPLE_RATE = 16000
         private const val CHUNK_SAMPLES = 800 // 50 ms at 16 kHz
         private const val PRE_ROLL_CHUNKS = 8 // 400 ms pre-roll so first syllable is never clipped
-        private const val SILENCE_END_CHUNKS = 16 // ~800 ms silence ends utterance
+        private const val SILENCE_END_CHUNKS = 10 // ~500 ms silence ends utterance (low latency)
         private const val MIN_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 35 / 100 // 0.35 s
         private const val MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 8 // 8 s max utterance
         private const val ALL_ZERO_LIMIT_CHUNKS = 35 // ~1.75 s of literal zero samples -> OS muted mic
