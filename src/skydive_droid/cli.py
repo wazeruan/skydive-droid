@@ -1,0 +1,137 @@
+"""CLI entry point for SkydiveDroid Mac M4 server, llama-server launcher, and ADB test runner."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import shutil
+import subprocess
+import sys
+
+import uvicorn
+from dotenv import load_dotenv
+from rich.console import Console
+
+from skydive_droid.adb_bridge import run_adb_loop
+from skydive_droid.app import create_app
+from skydive_droid.model_client import DEFAULT_LOCAL_MODEL_URL, DEFAULT_MODEL_NAME, SicoModelClient
+
+console = Console()
+
+HF_MODEL_PRESETS: dict[str, str] = {
+    "4b": "bartowski/Sico-GUI-4B-GGUF:Q4_K_M",
+    "4b-q8": "bartowski/Sico-GUI-4B-GGUF:Q8_0",
+    "9b": "bartowski/Sico-GUI-9B-GGUF:Q4_K_M",
+}
+
+
+def _cmd_start_model(args: argparse.Namespace) -> int:
+    binary = shutil.which("llama-server")
+    if not binary:
+        console.print("[red]llama-server not found.[/red] Install with: `brew install llama.cpp`")
+        return 1
+
+    hf_repo = args.hf or HF_MODEL_PRESETS[args.size]
+    cmd = [
+        binary,
+        "-hf",
+        hf_repo,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "-ngl",
+        "99",
+        "-c",
+        str(args.ctx),
+        "--flash-attn",
+        "on",
+    ]
+    console.print(f"[bold]Starting local Sico-GUI on Apple Silicon Metal:[/bold]\n  {' '.join(cmd)}")
+    try:
+        return subprocess.call(cmd)
+    except KeyboardInterrupt:
+        return 0
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    load_dotenv()
+    host = args.host or os.getenv("SICO_SERVER_HOST", "0.0.0.0")
+    port = args.port or int(os.getenv("SICO_SERVER_PORT", "8765"))
+    app = create_app(
+        auth_token=args.auth_token,
+        max_steps=args.max_steps,
+        safety_enabled=not args.no_safety,
+    )
+    console.print(f"[bold green]SkydiveDroid server listening on ws://{host}:{port}/ws/agent[/bold green]")
+    uvicorn.run(app, host=host, port=port, log_level="info")
+    return 0
+
+
+def _cmd_adb_run(args: argparse.Namespace) -> int:
+    load_dotenv()
+    client = SicoModelClient(
+        local_url=args.model_url or os.getenv("SICO_MODEL_URL", DEFAULT_LOCAL_MODEL_URL),
+        model_name=os.getenv("SICO_MODEL_NAME", DEFAULT_MODEL_NAME),
+        fallback_url=os.getenv("SICO_FALLBACK_URL", ""),
+        fallback_api_key=os.getenv("SICO_FALLBACK_API_KEY", ""),
+        fallback_model=os.getenv("SICO_FALLBACK_MODEL", ""),
+    )
+
+    async def _run() -> int:
+        try:
+            return await run_adb_loop(
+                goal=args.goal,
+                model_client=client,
+                serial=args.serial,
+                max_steps=args.max_steps,
+                execute=args.execute,
+            )
+        finally:
+            await client.aclose()
+
+    return asyncio.run(_run())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skydive-droid",
+        description="Skydive-style voice-controlled Android agent powered by Microsoft Sico-GUI on Mac M4",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_model = sub.add_parser("start-model", help="Launch local llama-server with Sico-GUI-4B or 9B GGUF")
+    p_model.add_argument("--size", choices=list(HF_MODEL_PRESETS.keys()), default="4b")
+    p_model.add_argument("--hf", default=None, help="Custom Hugging Face GGUF spec (repo:quant)")
+    p_model.add_argument("--host", default="127.0.0.1")
+    p_model.add_argument("--port", type=int, default=8081)
+    p_model.add_argument("--ctx", type=int, default=16384)
+    p_model.set_defaults(func=_cmd_start_model)
+
+    p_serve = sub.add_parser("serve", help="Start FastAPI WebSocket server for the Android app")
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+    p_serve.add_argument("--auth-token", default=None)
+    p_serve.add_argument("--max-steps", type=int, default=25)
+    p_serve.add_argument("--no-safety", action="store_true", help="Disable sensitive-action confirmation gate")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_adb = sub.add_parser("adb-run", help="Test Sico-GUI against your S24+ via USB/Wireless ADB")
+    p_adb.add_argument("--goal", required=True)
+    p_adb.add_argument("--serial", default=None, help="ADB device serial (e.g. 192.168.1.50:5555)")
+    p_adb.add_argument("--model-url", default=None)
+    p_adb.add_argument("--max-steps", type=int, default=12)
+    p_adb.add_argument("--execute", action="store_true", help="Execute real ADB taps/swipes (default dry-run)")
+    p_adb.set_defaults(func=_cmd_adb_run)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

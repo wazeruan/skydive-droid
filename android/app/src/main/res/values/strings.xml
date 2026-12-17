@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkydiveDroid</string>
+    <string name="tile_label">Skydive Voice</string>
+    <string name="accessibility_description">Allows SkydiveDroid to see your screen, show the floating voice control pill, and perform taps, swipes, and text input requested by your voice.</string>
+</resources>
