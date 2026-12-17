@@ -26,7 +26,13 @@ from typing import Any
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
-from skydive_droid.mailbox import AsyncLatestFrameMailbox, StreamFrame, decode_binary_frame
+from skydive_droid.mailbox import (
+    AUDIO_MAGIC,
+    AsyncLatestFrameMailbox,
+    StreamFrame,
+    decode_binary_audio,
+    decode_binary_frame,
+)
 from skydive_droid.model_client import (
     DEFAULT_LOCAL_MODEL_URL,
     DEFAULT_MODEL_NAME,
@@ -34,6 +40,7 @@ from skydive_droid.model_client import (
     SicoModelClient,
 )
 from skydive_droid.session import AgentSession
+from skydive_droid.stt import LocalWhisperSTT, STTProtocol
 
 logger = logging.getLogger("skydive_droid.ws")
 if not logger.handlers:
@@ -74,9 +81,15 @@ MOBILE_TEST_HTML = """<!doctype html>
 </html>"""
 
 
+STOP_WORDS = {"stop", "halt", "cancel", "abort", "停止", "停"}
+PAUSE_WORDS = {"pause", "hold", "freeze", "暂停"}
+RESUME_WORDS = {"resume", "continue", "继续"}
+
+
 def create_app(
     *,
     model_client: ModelClientProtocol | None = None,
+    stt_engine: STTProtocol | None = None,
     auth_token: str | None = None,
     max_steps: int = 25,
     safety_enabled: bool = True,
@@ -93,6 +106,7 @@ def create_app(
         fallback_api_key=os.getenv("SICO_FALLBACK_API_KEY", ""),
         fallback_model=os.getenv("SICO_FALLBACK_MODEL", ""),
     )
+    stt: STTProtocol = stt_engine or LocalWhisperSTT()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -133,6 +147,8 @@ def create_app(
         mailbox = AsyncLatestFrameMailbox()
         active_event = asyncio.Event()
         send_lock = asyncio.Lock()
+        audio_lock = asyncio.Lock()
+        audio_tasks: set[asyncio.Task[None]] = set()
         latest_ui_nodes: list[dict[str, Any]] = []
         frame_seq = 0
         closed = False
@@ -140,6 +156,101 @@ def create_app(
         async def send_event(evt: dict[str, Any]) -> None:
             async with send_lock:
                 await ws.send_json(evt)
+
+        async def handle_audio_packet(sample_rate: int, pcm_bytes: bytes) -> None:
+            async with audio_lock:
+                if closed:
+                    return
+                try:
+                    res = await stt.transcribe_pcm(pcm_bytes, sample_rate=sample_rate)
+                except Exception as exc:
+                    logger.warning("STT error: %s", exc)
+                    if not closed:
+                        try:
+                            await send_event({"type": "error", "message": f"STT error: {exc}"})
+                        except Exception:
+                            pass
+                    return
+
+                if closed:
+                    return
+                text = res.text.strip()
+                if not text:
+                    logger.info(
+                        "Voice audio (%.2fs) produced empty transcript (%.0fms)",
+                        res.audio_seconds,
+                        res.latency_ms,
+                    )
+                    try:
+                        await send_event(
+                            {
+                                "type": "transcript",
+                                "text": "",
+                                "intent": "empty",
+                                "latency_ms": res.latency_ms,
+                                "language": res.language,
+                            }
+                        )
+                    except Exception:
+                        pass
+                    return
+
+                low = text.lower().strip(" .!?,;:'\"。！？，")
+                if low in STOP_WORDS:
+                    intent = "stop"
+                    active_event.clear()
+                    mailbox.clear_unread()
+                    status_evt = session.stop()
+                elif low in PAUSE_WORDS:
+                    intent = "pause"
+                    active_event.clear()
+                    status_evt = session.pause()
+                elif low in RESUME_WORDS:
+                    intent = "resume"
+                    status_evt = session.resume()
+                    if session.goal and not session.paused:
+                        active_event.set()
+                elif (
+                    session.goal
+                    and not session.stopped
+                    and not session.paused
+                    and (
+                        low.startswith("no ")
+                        or low.startswith("wait ")
+                        or low.startswith("instead ")
+                    )
+                ):
+                    intent = "steer"
+                    status_evt = session.steer(text)
+                    if session.goal and not session.paused:
+                        active_event.set()
+                else:
+                    intent = "set_goal"
+                    status_evt = session.set_goal(text)
+                    if session.goal and not session.paused:
+                        active_event.set()
+
+                logger.info(
+                    "Voice [%s] (%sms, %.2fs, lang=%s): %r",
+                    intent,
+                    res.latency_ms,
+                    res.audio_seconds,
+                    res.language,
+                    text,
+                )
+                try:
+                    await send_event(
+                        {
+                            "type": "transcript",
+                            "text": text,
+                            "intent": intent,
+                            "latency_ms": res.latency_ms,
+                            "language": res.language,
+                        }
+                    )
+                    await send_event(status_evt)
+                except Exception:
+                    pass
 
         async def inference_worker() -> None:
             while not closed:
@@ -227,9 +338,20 @@ def create_app(
                 if raw_msg.get("type") == "websocket.disconnect":
                     break
 
-                # Binary video frame from continuous Android MediaProjection stream
+                # Binary payload: either `SKAU` voice utterance or `SKDR` video frame
                 bdata = raw_msg.get("bytes")
                 if bdata is not None:
+                    if bdata[:4] == AUDIO_MAGIC:
+                        try:
+                            sr, pcm = decode_binary_audio(bdata)
+                        except ValueError as exc:
+                            await send_event({"type": "error", "message": str(exc)})
+                            continue
+                        task = asyncio.create_task(handle_audio_packet(sr, pcm))
+                        audio_tasks.add(task)
+                        task.add_done_callback(audio_tasks.discard)
+                        continue
+
                     frame_seq += 1
                     try:
                         frame = decode_binary_frame(bdata, seq=frame_seq)
@@ -319,9 +441,13 @@ def create_app(
             active_event.set()
             mailbox.close()
             worker_task.cancel()
+            for t in list(audio_tasks):
+                t.cancel()
             try:
                 await worker_task
             except (asyncio.CancelledError, Exception):
                 pass
+            if audio_tasks:
+                await asyncio.gather(*list(audio_tasks), return_exceptions=True)
 
     return app

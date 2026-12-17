@@ -53,6 +53,7 @@ data class WireAction(
 
 object Protocol {
     private val MAGIC = byteArrayOf('S'.code.toByte(), 'K'.code.toByte(), 'D'.code.toByte(), 'R'.code.toByte())
+    private val AUDIO_MAGIC = byteArrayOf('S'.code.toByte(), 'K'.code.toByte(), 'A'.code.toByte(), 'U'.code.toByte())
 
     /** Pack JPEG bytes into the 16-byte big-endian `SKDR` binary WebSocket frame. */
     fun encodeBinaryFrame(
@@ -67,6 +68,18 @@ object Protocol {
         buf.putShort(origWidth.coerceIn(1, 65535).toShort())
         buf.putShort(origHeight.coerceIn(1, 65535).toShort())
         buf.put(jpegBytes)
+        return buf.array()
+    }
+
+    /** Pack raw 16-bit LE mono PCM bytes into an 8-byte big-endian `SKAU` binary audio packet. */
+    fun encodeBinaryAudio(
+        pcmBytes: ByteArray,
+        sampleRate: Int = 16000,
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(8 + pcmBytes.size).order(ByteOrder.BIG_ENDIAN)
+        buf.put(AUDIO_MAGIC)
+        buf.putInt(sampleRate.coerceIn(8000, 96000))
+        buf.put(pcmBytes)
         return buf.array()
     }
 

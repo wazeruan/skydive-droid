@@ -9,10 +9,13 @@ from skydive_droid.app import create_app
 from skydive_droid.mailbox import (
     AsyncLatestFrameMailbox,
     StreamFrame,
+    decode_binary_audio,
     decode_binary_frame,
+    encode_binary_audio,
     encode_binary_frame,
 )
 from skydive_droid.model_client import MockSicoClient
+from skydive_droid.stt import MockSTT, pcm16_to_float32
 
 
 def test_binary_frame_codec_roundtrip() -> None:
@@ -99,3 +102,59 @@ def test_health_and_continuous_binary_websocket_stream() -> None:
             ws.send_json({"type": "stop"})
             stopped = ws.receive_json()
             assert stopped["state"] == "stopped"
+
+
+def test_binary_audio_codec_and_websocket_stt() -> None:
+    pcm = b"\x00\x01\x00\xff" * 8000  # 1 second at 16 kHz (32000 bytes = 16000 samples)
+    pkt = encode_binary_audio(pcm, sample_rate=16000)
+    assert pkt[:4] == b"SKAU"
+    assert len(pkt) == 8 + len(pcm)
+
+    sr, decoded_pcm = decode_binary_audio(pkt)
+    assert sr == 16000
+    assert decoded_pcm == pcm
+
+    f32 = pcm16_to_float32(pcm, sample_rate=16000)
+    assert f32.shape == (16000,)
+    assert float(f32.max()) <= 1.0 and float(f32.min()) >= -1.0
+
+    mock_stt = MockSTT(["Open YouTube", "stop"])
+    app = create_app(
+        model_client=MockSicoClient(),
+        stt_engine=mock_stt,
+        auth_token="secret-123",
+        action_settle_ms=0.0,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/agent?token=secret-123") as ws:
+            ready = ws.receive_json()
+            assert ready["type"] == "ready"
+
+            # Push a live binary video frame, then speak via SKAU binary audio
+            ws.send_bytes(encode_binary_frame(b"\xff\xd8\xff\xd9", width=1080, height=2340))
+            ws.send_bytes(encode_binary_audio(pcm, sample_rate=16000))
+
+            got_types: list[str] = []
+            transcript_evt = None
+            action_evt = None
+            for _ in range(4):
+                evt = ws.receive_json()
+                got_types.append(evt["type"])
+                if evt["type"] == "transcript":
+                    transcript_evt = evt
+                elif evt["type"] == "action":
+                    action_evt = evt
+            assert transcript_evt is not None
+            assert transcript_evt["text"] == "Open YouTube"
+            assert transcript_evt["intent"] == "set_goal"
+            assert action_evt is not None
+            assert action_evt["action"]["action_type"] == "click"
+
+            # Speak "stop" via SKAU audio -> stops session immediately
+            ws.send_bytes(encode_binary_audio(pcm, sample_rate=16000))
+            t_stop = ws.receive_json()
+            s_stop = ws.receive_json()
+            assert t_stop["type"] == "transcript"
+            assert t_stop["intent"] == "stop"
+            assert s_stop["type"] == "status"
+            assert s_stop["state"] == "stopped"

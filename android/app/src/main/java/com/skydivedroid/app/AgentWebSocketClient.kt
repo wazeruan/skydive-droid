@@ -99,6 +99,15 @@ class AgentWebSocketClient(
         return ws.send(ByteString.of(*bytes))
     }
 
+    /** Send a binary voice utterance (`SKAU`) without dropping due to video queue traffic. */
+    fun sendAudio(bytes: ByteArray): Boolean {
+        val ws = webSocket ?: return false
+        if (ws.queueSize() > 2_097_152L) {
+            return false
+        }
+        return ws.send(ByteString.of(*bytes))
+    }
+
     fun disconnect() {
         shouldReconnect = false
         mainHandler.removeCallbacksAndMessages(null)

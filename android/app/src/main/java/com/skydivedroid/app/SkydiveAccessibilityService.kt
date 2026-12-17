@@ -26,8 +26,6 @@ class SkydiveAccessibilityService : AccessibilityService() {
         const val PREFS_NAME = "skydive_droid_prefs"
         const val KEY_WS_URL = "ws_url"
         const val KEY_AUTH_TOKEN = "auth_token"
-        private val STOP_WORDS = setOf("stop", "halt", "cancel", "abort")
-        private val PAUSE_WORDS = setOf("pause", "hold", "freeze")
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -42,6 +40,8 @@ class SkydiveAccessibilityService : AccessibilityService() {
     private var running = false
     @Volatile
     private var waitingConfirm = false
+    @Volatile
+    private var wsConnected = false
     private var captureScheduled = false
     private var lastUiPushMs: Long = 0L
 
@@ -60,10 +60,23 @@ class SkydiveAccessibilityService : AccessibilityService() {
         )
         voice = VoiceEngine(
             context = this,
-            onTranscript = { text, isPartial -> handleTranscript(text, isPartial) },
+            onAudioUtterance = { pcmBytes, sampleRate ->
+                val pkt = Protocol.encodeBinaryAudio(pcmBytes, sampleRate)
+                val sent = wsClient?.sendAudio(pkt) ?: false
+                if (sent) {
+                    overlay.updateStatus("Transcribing...", micActive = voice.isListening())
+                } else {
+                    overlay.updateStatus("Not connected to Mac M4", micActive = voice.isListening())
+                }
+            },
             onReady = {
                 if (!running) {
                     overlay.updateStatus("Mic LIVE — speak now!", micActive = true)
+                }
+            },
+            onSpeechActive = { active ->
+                if (active) {
+                    overlay.updateStatus("Hearing you...", micActive = true)
                 }
             },
             onError = { err -> overlay.updateStatus("Voice: $err", micActive = false) },
@@ -110,6 +123,15 @@ class SkydiveAccessibilityService : AccessibilityService() {
         }
     }
 
+    /** Called by StreamForegroundService right after startForeground(..., MICROPHONE) completes. */
+    fun onForegroundMicReady() {
+        mainHandler.post {
+            if (wsConnected && ::voice.isInitialized && !voice.isListening()) {
+                voice.startListening()
+            }
+        }
+    }
+
     fun startOverlayAndConnect() {
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val url = prefs.getString(KEY_WS_URL, "ws://100.64.0.1:8765/ws/agent").orEmpty()
@@ -117,15 +139,27 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
         overlay.show()
         overlay.updateStatus("Connecting to Mac M4...", micActive = false)
+        wsConnected = false
         wsClient?.disconnect()
         wsClient = AgentWebSocketClient(
             onConnected = {
-                val streamTag = if (StreamForegroundService.isStreaming) "Live stream" else "Fallback capture"
-                voice.startListening()
+                wsConnected = true
+                val streamTag = if (StreamForegroundService.isStreaming) "Live stream" else "Stream starting"
                 overlay.updateStatus("$streamTag ready — speak!", micActive = true)
                 wsClient?.send(Protocol.uiNodes(collectUiNodes()))
+                if (StreamForegroundService.isStreaming) {
+                    voice.startListening()
+                } else {
+                    // Wait briefly for StreamForegroundService.startForeground(..., MICROPHONE)
+                    mainHandler.postDelayed({
+                        if (wsConnected && !voice.isListening()) {
+                            voice.startListening()
+                        }
+                    }, 400L)
+                }
             },
             onDisconnected = { reason ->
+                wsConnected = false
                 running = false
                 overlay.updateStatus("Disconnected: $reason")
             },
@@ -134,6 +168,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
     }
 
     fun hideOverlay() {
+        wsConnected = false
         stopSession()
         voice.stopListening()
         wsClient?.disconnect()
@@ -147,11 +182,10 @@ class SkydiveAccessibilityService : AccessibilityService() {
 
     private fun toggleVoice() {
         if (voice.isListening()) {
-            voice.stopListening()
             overlay.updateStatus("Mic muted", micActive = false)
+            voice.stopListening()
         } else {
             voice.startListening()
-            overlay.updateStatus("Listening...", micActive = true)
         }
     }
 
@@ -165,41 +199,52 @@ class SkydiveAccessibilityService : AccessibilityService() {
         overlay.updateStatus("Stopped", micActive = voice.isListening())
     }
 
-    private fun handleTranscript(text: String, isPartial: Boolean) {
-        val low = text.lowercase().trim()
-        if (low in STOP_WORDS) {
-            stopSession()
-            return
-        }
-        if (low in PAUSE_WORDS) {
-            running = false
-            wsClient?.send(Protocol.pause())
-            overlay.updateStatus("Paused", micActive = true)
-            return
-        }
-        if (isPartial) return
-
-        val isSteer = running && (low.startsWith("no ") || low.startsWith("wait ") || low.startsWith("instead"))
-        waitingConfirm = false
-        overlay.hideConfirm()
-        wsClient?.send(Protocol.uiNodes(collectUiNodes()))
-        if (isSteer) {
-            wsClient?.send(Protocol.steer(text))
-            overlay.updateStatus("Steering: $text", micActive = true)
-        } else {
-            activeGoal = text
-            running = true
-            wsClient?.send(Protocol.setGoal(text))
-            overlay.updateStatus("Goal: $text", micActive = true)
-        }
-        // Only pull a fallback screenshot if continuous MediaProjection stream is not active
-        if (!StreamForegroundService.isStreaming) {
-            scheduleFallbackCapture(200L)
-        }
-    }
-
     private fun handleServerMessage(msg: JSONObject) {
         when (msg.optString("type")) {
+            "transcript" -> {
+                val text = msg.optString("text", "").trim()
+                val intent = msg.optString("intent", "")
+                when (intent) {
+                    "empty" -> {
+                        if (!running) {
+                            overlay.updateStatus("Mic LIVE — speak now!", micActive = voice.isListening())
+                        }
+                    }
+                    "stop" -> {
+                        running = false
+                        waitingConfirm = false
+                        activeGoal = ""
+                        captureScheduled = false
+                        overlay.hideConfirm()
+                        overlay.updateStatus("Stopped", micActive = voice.isListening())
+                    }
+                    "pause" -> {
+                        running = false
+                        overlay.updateStatus("Paused", micActive = voice.isListening())
+                    }
+                    "resume" -> {
+                        running = true
+                        overlay.updateStatus("Resumed", micActive = voice.isListening())
+                    }
+                    "steer" -> {
+                        waitingConfirm = false
+                        overlay.hideConfirm()
+                        wsClient?.send(Protocol.uiNodes(collectUiNodes()))
+                        overlay.updateStatus("Steering: $text", micActive = voice.isListening())
+                    }
+                    "set_goal" -> {
+                        activeGoal = text
+                        running = true
+                        waitingConfirm = false
+                        overlay.hideConfirm()
+                        wsClient?.send(Protocol.uiNodes(collectUiNodes()))
+                        overlay.updateStatus("Goal: $text", micActive = voice.isListening())
+                        if (!StreamForegroundService.isStreaming) {
+                            scheduleFallbackCapture(200L)
+                        }
+                    }
+                }
+            }
             "status" -> {
                 val state = msg.optString("state")
                 val text = msg.optString("message", state)

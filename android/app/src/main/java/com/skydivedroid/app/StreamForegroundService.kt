@@ -59,6 +59,7 @@ class StreamForegroundService : Service() {
         }
 
         startForegroundWithNotification()
+        SkydiveAccessibilityService.instance?.onForegroundMicReady()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, resultData)
         if (projection == null) {
