@@ -4,8 +4,11 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -18,15 +21,19 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Direct hardware `AudioRecord` (16 kHz mono 16-bit PCM) + energy VAD voice capture.
+ * Hands-free continuous `AudioRecord` (16 kHz mono 16-bit PCM) + adaptive VAD.
  *
- * Bypasses Android/Samsung `SpeechRecognizer` completely (no `ERROR_CLIENT`, no system chimes,
- * guaranteed Android 14+ green microphone dot, works offline) and streams spoken utterances
- * directly to the Mac M4 `faster-whisper` server over the existing WebSocket.
+ * Designed for zero-touch daily use even while videos/music play on the phone:
+ * 1. Uses `VOICE_COMMUNICATION` + hardware `AcousticEchoCanceler` & `NoiseSuppressor`
+ *    to suppress phone speaker playback without pausing your video.
+ * 2. Tracks `AudioManager.isMusicActive` and raises the adaptive noise-floor ceiling when
+ *    media is playing, tagging each `SKAU` audio packet with `mediaPlaying = true`.
+ * 3. On the Mac M4 server, utterances captured while `mediaPlaying == true` require the
+ *    wake word ("Skydive ...") so dialogue from YouTube/TikTok videos is ignored.
  */
 class VoiceEngine(
     private val context: Context,
-    private val onAudioUtterance: (pcmBytes: ByteArray, sampleRate: Int) -> Unit,
+    private val onAudioUtterance: (pcmBytes: ByteArray, sampleRate: Int, mediaPlaying: Boolean) -> Unit,
     private val onReady: () -> Unit = {},
     private val onSpeechActive: (Boolean) -> Unit = {},
     private val onError: (String) -> Unit,
@@ -35,13 +42,14 @@ class VoiceEngine(
         const val SAMPLE_RATE = 16000
         private const val CHUNK_SAMPLES = 800 // 50 ms at 16 kHz
         private const val PRE_ROLL_CHUNKS = 8 // 400 ms pre-roll so first syllable is never clipped
-        private const val SILENCE_END_CHUNKS = 17 // ~850 ms silence ends utterance
+        private const val SILENCE_END_CHUNKS = 16 // ~800 ms silence ends utterance
         private const val MIN_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 35 / 100 // 0.35 s
-        private const val MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 10 // 10 s
+        private const val MAX_UTTERANCE_BYTES = SAMPLE_RATE * 2 * 8 // 8 s max utterance
         private const val ALL_ZERO_LIMIT_CHUNKS = 35 // ~1.75 s of literal zero samples -> OS muted mic
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var tts: TextToSpeech? = null
     private var ttsReady = false
 
@@ -106,16 +114,43 @@ class VoiceEngine(
         }
         val bufBytes = max(minBuf * 2, SAMPLE_RATE * 2)
 
-        val recorder = buildRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes)
+        // Prefer VOICE_COMMUNICATION for Samsung S24+ hardware AEC + beamforming + noise suppression.
+        val recorder = buildRecorder(MediaRecorder.AudioSource.VOICE_COMMUNICATION, bufBytes)
+            ?: buildRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes)
             ?: buildRecorder(MediaRecorder.AudioSource.MIC, bufBytes)
         if (recorder == null) {
             mainHandler.post { onError("Mic init failed — check permissions") }
             return
         }
 
+        val ns = if (NoiseSuppressor.isAvailable()) {
+            val created = runCatching { NoiseSuppressor.create(recorder.audioSessionId) }.getOrNull()
+            if (created != null && runCatching { created.enabled = true }.isFailure) {
+                runCatching { created.release() }
+                null
+            } else {
+                created
+            }
+        } else {
+            null
+        }
+        val aec = if (AcousticEchoCanceler.isAvailable()) {
+            val created = runCatching { AcousticEchoCanceler.create(recorder.audioSessionId) }.getOrNull()
+            if (created != null && runCatching { created.enabled = true }.isFailure) {
+                runCatching { created.release() }
+                null
+            } else {
+                created
+            }
+        } else {
+            null
+        }
+
         try {
             recorder.startRecording()
         } catch (e: Exception) {
+            runCatching { ns?.release() }
+            runCatching { aec?.release() }
             runCatching { recorder.release() }
             mainHandler.post { onError("Mic start failed: ${e.message ?: "security"}") }
             return
@@ -125,7 +160,7 @@ class VoiceEngine(
         listening = true
         mainHandler.post { onReady() }
 
-        val t = Thread({ captureLoop(recorder) }, "skydive-mic-vad").apply {
+        val t = Thread({ captureLoop(recorder, ns, aec) }, "skydive-mic-handsfree").apply {
             isDaemon = true
             start()
         }
@@ -181,7 +216,11 @@ class VoiceEngine(
         tts = null
     }
 
-    private fun captureLoop(recorder: AudioRecord) {
+    private fun captureLoop(
+        recorder: AudioRecord,
+        ns: NoiseSuppressor?,
+        aec: AcousticEchoCanceler?,
+    ) {
         val shorts = ShortArray(CHUNK_SAMPLES)
         val preRoll = ArrayDeque<ByteArray>(PRE_ROLL_CHUNKS + 1)
         val utterance = ByteArrayOutputStream(SAMPLE_RATE * 4)
@@ -189,15 +228,16 @@ class VoiceEngine(
         var noiseFloor = 220.0
         var calibCount = 0
         var inSpeech = false
+        var utteranceHadMedia = false
         var silentChunks = 0
         var consecutiveZeroChunks = 0
         var zeroWarned = false
 
         try {
-            while (listening) {
+            while (listening && audioRecord === recorder) {
                 val read = recorder.read(shorts, 0, shorts.size)
                 if (read < 0) {
-                    if (listening) {
+                    if (listening && audioRecord === recorder) {
                         listening = false
                         mainHandler.post { onError("Mic read error ($read) — tap Mic to retry") }
                     }
@@ -248,20 +288,33 @@ class VoiceEngine(
                     zeroWarned = false
                 }
 
+                val mediaNow = runCatching { audioManager.isMusicActive }.getOrDefault(false)
+                val floorCap = if (mediaNow) 3500.0 else 1200.0
+
                 if (calibCount < 6) {
                     calibCount++
                     noiseFloor = ((noiseFloor * (calibCount - 1)) + rms) / calibCount
-                    noiseFloor = noiseFloor.coerceIn(120.0, 1200.0)
+                    noiseFloor = noiseFloor.coerceIn(120.0, floorCap)
                     pushPreRoll(preRoll, chunkBytes)
                     continue
                 }
 
-                val speechThreshold = max(460.0, noiseFloor * 2.5)
-                val silenceThreshold = max(290.0, noiseFloor * 1.65)
+                // Require stronger SNR over background when phone media/video is playing
+                val speechThreshold = if (mediaNow) {
+                    max(900.0, noiseFloor * 2.8)
+                } else {
+                    max(460.0, noiseFloor * 2.5)
+                }
+                val silenceThreshold = if (mediaNow) {
+                    max(600.0, noiseFloor * 1.8)
+                } else {
+                    max(290.0, noiseFloor * 1.65)
+                }
 
                 if (!inSpeech) {
                     if (rms >= speechThreshold) {
                         inSpeech = true
+                        utteranceHadMedia = mediaNow
                         silentChunks = 0
                         utterance.reset()
                         for (p in preRoll) utterance.write(p)
@@ -269,10 +322,12 @@ class VoiceEngine(
                         utterance.write(chunkBytes)
                         mainHandler.post { onSpeechActive(true) }
                     } else {
-                        noiseFloor = (noiseFloor * 0.96 + rms * 0.04).coerceIn(120.0, 1200.0)
+                        val alpha = if (mediaNow) 0.10 else 0.04
+                        noiseFloor = (noiseFloor * (1.0 - alpha) + rms * alpha).coerceIn(120.0, floorCap)
                         pushPreRoll(preRoll, chunkBytes)
                     }
                 } else {
+                    if (mediaNow) utteranceHadMedia = true
                     utterance.write(chunkBytes)
                     if (rms < silenceThreshold) {
                         silentChunks++
@@ -284,24 +339,32 @@ class VoiceEngine(
                     val reachedMaxLen = utterance.size() >= MAX_UTTERANCE_BYTES
                     if (reachedSilence || reachedMaxLen) {
                         val pcm = utterance.toByteArray()
+                        val hadMedia = utteranceHadMedia
                         utterance.reset()
                         inSpeech = false
+                        utteranceHadMedia = false
                         silentChunks = 0
                         mainHandler.post { onSpeechActive(false) }
                         if (pcm.size >= MIN_UTTERANCE_BYTES) {
-                            onAudioUtterance(pcm, SAMPLE_RATE)
+                            onAudioUtterance(pcm, SAMPLE_RATE, hadMedia)
                         }
                     }
                 }
             }
 
-            // If user tapped Mic to stop while speaking (Push-to-Talk), flush what they said!
             if (inSpeech && utterance.size() >= MIN_UTTERANCE_BYTES) {
                 val pcm = utterance.toByteArray()
+                val hadMedia = utteranceHadMedia
                 mainHandler.post { onSpeechActive(false) }
-                onAudioUtterance(pcm, SAMPLE_RATE)
+                onAudioUtterance(pcm, SAMPLE_RATE, hadMedia)
             }
         } finally {
+            if (audioRecord === recorder) {
+                listening = false
+                audioRecord = null
+            }
+            runCatching { ns?.release() }
+            runCatching { aec?.release() }
             runCatching { recorder.stop() }
             runCatching { recorder.release() }
         }

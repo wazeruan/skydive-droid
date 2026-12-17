@@ -29,7 +29,8 @@ class OverlayController(
     private var rootView: LinearLayout? = null
     private var windowParams: WindowManager.LayoutParams? = null
     private var topRow: LinearLayout? = null
-    private var foldedChip: Button? = null
+    private var foldedRow: LinearLayout? = null
+    private var foldedMicBtn: Button? = null
     private var statusText: TextView? = null
     private var micBtn: Button? = null
     private var confirmRow: LinearLayout? = null
@@ -56,22 +57,46 @@ class OverlayController(
                 }
             }
 
-            // Compact folded chip (hidden while expanded)
-            val chip = Button(context).apply {
-                text = "● Skydive"
-                textSize = 11f
+            // Compact folded corner pill: [🎤] (1-tap talk) + [Skydive] (unfold)
+            val fRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+            }
+            val fMic = Button(context).apply {
+                text = "🎤"
+                textSize = 12f
                 setTextColor(Color.WHITE)
-                background = pillDrawable(Color.parseColor("#1E293B"), 16 * dp)
-                setPadding((10 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+                background = pillDrawable(Color.parseColor("#2563EB"), 14 * dp)
+                setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
                 minHeight = 0
                 minimumHeight = 0
                 minWidth = 0
                 minimumWidth = 0
-                visibility = View.GONE
+                setOnClickListener { onToggleMic() }
+            }
+            foldedMicBtn = fMic
+
+            val chip = Button(context).apply {
+                text = "Skydive"
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                background = pillDrawable(Color.parseColor("#1E293B"), 14 * dp)
+                setPadding((9 * dp).toInt(), (4 * dp).toInt(), (9 * dp).toInt(), (4 * dp).toInt())
+                minHeight = 0
+                minimumHeight = 0
+                minWidth = 0
+                minimumWidth = 0
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = (4 * dp).toInt() }
                 setOnClickListener { setFolded(false) }
             }
-            foldedChip = chip
-            container.addView(chip)
+            fRow.addView(fMic)
+            fRow.addView(chip)
+            foldedRow = fRow
+            container.addView(fRow)
 
             // Full expanded top row
             val row = LinearLayout(context).apply {
@@ -223,13 +248,13 @@ class OverlayController(
             if (collapse) {
                 topRow?.visibility = View.GONE
                 confirmRow?.visibility = View.GONE
-                foldedChip?.visibility = View.VISIBLE
+                foldedRow?.visibility = View.VISIBLE
                 root.setPadding((4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt(), (4 * dp).toInt())
                 params.width = WindowManager.LayoutParams.WRAP_CONTENT
                 params.gravity = Gravity.TOP or Gravity.END
                 params.x = (10 * dp).toInt()
             } else {
-                foldedChip?.visibility = View.GONE
+                foldedRow?.visibility = View.GONE
                 topRow?.visibility = View.VISIBLE
                 if (activeConfirmId != null) {
                     confirmRow?.visibility = View.VISIBLE
@@ -257,8 +282,12 @@ class OverlayController(
         mainHandler.post {
             statusText?.text = message
             if (micActive != null) {
+                val dp = context.resources.displayMetrics.density
+                val bgColor = Color.parseColor(if (micActive) "#16A34A" else "#2563EB")
                 micBtn?.text = if (micActive) "LIVE" else "Mic"
-                foldedChip?.text = if (micActive) "🟢 Skydive" else "● Skydive"
+                micBtn?.background = pillDrawable(bgColor, 14 * dp)
+                foldedMicBtn?.text = if (micActive) "🟢" else "🎤"
+                foldedMicBtn?.background = pillDrawable(bgColor, 14 * dp)
             }
         }
     }

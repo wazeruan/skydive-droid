@@ -60,22 +60,24 @@ class SkydiveAccessibilityService : AccessibilityService() {
         )
         voice = VoiceEngine(
             context = this,
-            onAudioUtterance = { pcmBytes, sampleRate ->
-                val pkt = Protocol.encodeBinaryAudio(pcmBytes, sampleRate)
+            onAudioUtterance = { pcmBytes, sampleRate, mediaPlaying ->
+                val pkt = Protocol.encodeBinaryAudio(pcmBytes, sampleRate, mediaPlaying)
                 val sent = wsClient?.sendAudio(pkt) ?: false
                 if (sent) {
-                    overlay.updateStatus("Transcribing...", micActive = voice.isListening())
+                    if (!mediaPlaying) {
+                        overlay.updateStatus("Transcribing...", micActive = voice.isListening())
+                    }
                 } else {
                     overlay.updateStatus("Not connected to Mac M4", micActive = voice.isListening())
                 }
             },
             onReady = {
                 if (!running) {
-                    overlay.updateStatus("Mic LIVE — speak now!", micActive = true)
+                    overlay.updateStatus("Hands-free LIVE — speak!", micActive = true)
                 }
             },
             onSpeechActive = { active ->
-                if (active) {
+                if (active && !running) {
                     overlay.updateStatus("Hearing you...", micActive = true)
                 }
             },
@@ -150,7 +152,6 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 if (StreamForegroundService.isStreaming) {
                     voice.startListening()
                 } else {
-                    // Wait briefly for StreamForegroundService.startForeground(..., MICROPHONE)
                     mainHandler.postDelayed({
                         if (wsConnected && !voice.isListening()) {
                             voice.startListening()
@@ -161,7 +162,7 @@ class SkydiveAccessibilityService : AccessibilityService() {
             onDisconnected = { reason ->
                 wsConnected = false
                 running = false
-                overlay.updateStatus("Disconnected: $reason")
+                overlay.updateStatus("Disconnected: $reason", micActive = false)
             },
             onMessage = { msg -> handleServerMessage(msg) },
         ).also { it.connect(url, token) }
@@ -205,9 +206,9 @@ class SkydiveAccessibilityService : AccessibilityService() {
                 val text = msg.optString("text", "").trim()
                 val intent = msg.optString("intent", "")
                 when (intent) {
-                    "empty" -> {
+                    "empty", "ignored_media" -> {
                         if (!running) {
-                            overlay.updateStatus("Mic LIVE — speak now!", micActive = voice.isListening())
+                            overlay.updateStatus("Hands-free LIVE — speak!", micActive = voice.isListening())
                         }
                     }
                     "stop" -> {

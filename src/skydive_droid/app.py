@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from typing import Any
@@ -30,7 +31,7 @@ from skydive_droid.mailbox import (
     AUDIO_MAGIC,
     AsyncLatestFrameMailbox,
     StreamFrame,
-    decode_binary_audio,
+    decode_binary_audio_ex,
     decode_binary_frame,
 )
 from skydive_droid.model_client import (
@@ -84,6 +85,21 @@ MOBILE_TEST_HTML = """<!doctype html>
 STOP_WORDS = {"stop", "halt", "cancel", "abort", "停止", "停"}
 PAUSE_WORDS = {"pause", "hold", "freeze", "暂停"}
 RESUME_WORDS = {"resume", "continue", "继续"}
+_WAKE_WORD_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi)[,，.!！\s]+)?"
+    r"(?:(?:sky\s*dive|sky\s*drive|skydive|skydrive)(?=$|[\s,，:：.!！?？-])|小天)"
+    r"[\s,，:：.!！?？-]*",
+    re.IGNORECASE,
+)
+
+
+def strip_wake_word(text: str) -> tuple[bool, str]:
+    """Check for a wake-word prefix (e.g. 'Skydive, ...') and return (matched, remainder)."""
+    cleaned = text.strip()
+    m = _WAKE_WORD_RE.match(cleaned)
+    if not m:
+        return False, cleaned
+    return True, cleaned[m.end() :].strip()
 
 
 def create_app(
@@ -157,7 +173,11 @@ def create_app(
             async with send_lock:
                 await ws.send_json(evt)
 
-        async def handle_audio_packet(sample_rate: int, pcm_bytes: bytes) -> None:
+        async def handle_audio_packet(
+            sample_rate: int,
+            pcm_bytes: bytes,
+            media_playing: bool,
+        ) -> None:
             async with audio_lock:
                 if closed:
                     return
@@ -174,11 +194,12 @@ def create_app(
 
                 if closed:
                     return
-                text = res.text.strip()
-                if not text:
+                raw_text = res.text.strip()
+                if not raw_text:
                     logger.info(
-                        "Voice audio (%.2fs) produced empty transcript (%.0fms)",
+                        "Voice audio (%.2fs, media=%s) produced empty transcript (%.0fms)",
                         res.audio_seconds,
+                        media_playing,
                         res.latency_ms,
                     )
                     try:
@@ -195,7 +216,50 @@ def create_app(
                         pass
                     return
 
+                has_wake, stripped = strip_wake_word(raw_text)
+                text = stripped if has_wake else raw_text
                 low = text.lower().strip(" .!?,;:'\"。！？，")
+                goal_active = bool(session.goal and not session.stopped and not session.paused)
+
+                # When phone media/video is playing, ignore speaker bleed unless addressed via wake word
+                # (or an urgent stop/pause command while a goal is actively running).
+                if media_playing and not has_wake:
+                    if not (goal_active and (low in STOP_WORDS or low in PAUSE_WORDS)):
+                        logger.info(
+                            "Ignored media-playing audio (%.2fs, no wake word): %r",
+                            res.audio_seconds,
+                            raw_text,
+                        )
+                        try:
+                            await send_event(
+                                {
+                                    "type": "transcript",
+                                    "text": "",
+                                    "intent": "ignored_media",
+                                    "latency_ms": res.latency_ms,
+                                    "language": res.language,
+                                }
+                            )
+                        except Exception:
+                            pass
+                        return
+
+                if not text:
+                    # User only said the wake word with no command yet
+                    try:
+                        await send_event(
+                            {
+                                "type": "transcript",
+                                "text": "",
+                                "intent": "empty",
+                                "latency_ms": res.latency_ms,
+                                "language": res.language,
+                            }
+                        )
+                    except Exception:
+                        pass
+                    return
+
                 if low in STOP_WORDS:
                     intent = "stop"
                     active_event.clear()
@@ -211,9 +275,7 @@ def create_app(
                     if session.goal and not session.paused:
                         active_event.set()
                 elif (
-                    session.goal
-                    and not session.stopped
-                    and not session.paused
+                    goal_active
                     and (
                         low.startswith("no ")
                         or low.startswith("wait ")
@@ -231,10 +293,11 @@ def create_app(
                         active_event.set()
 
                 logger.info(
-                    "Voice [%s] (%sms, %.2fs, lang=%s): %r",
+                    "Voice [%s] (%sms, %.2fs, media=%s, lang=%s): %r",
                     intent,
                     res.latency_ms,
                     res.audio_seconds,
+                    media_playing,
                     res.language,
                     text,
                 )
@@ -343,11 +406,11 @@ def create_app(
                 if bdata is not None:
                     if bdata[:4] == AUDIO_MAGIC:
                         try:
-                            sr, pcm = decode_binary_audio(bdata)
+                            sr, media_playing, pcm = decode_binary_audio_ex(bdata)
                         except ValueError as exc:
                             await send_event({"type": "error", "message": str(exc)})
                             continue
-                        task = asyncio.create_task(handle_audio_packet(sr, pcm))
+                        task = asyncio.create_task(handle_audio_packet(sr, pcm, media_playing))
                         audio_tasks.add(task)
                         task.add_done_callback(audio_tasks.discard)
                         continue

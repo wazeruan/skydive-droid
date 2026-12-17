@@ -22,6 +22,8 @@ FRAME_HEADER_SIZE = struct.calcsize(FRAME_HEADER_FMT)  # 16 bytes
 AUDIO_MAGIC = b"SKAU"
 AUDIO_HEADER_FMT = ">4sI"
 AUDIO_HEADER_SIZE = struct.calcsize(AUDIO_HEADER_FMT)  # 8 bytes
+AUDIO_FLAG_MEDIA_PLAYING = 0x80000000
+AUDIO_SAMPLE_RATE_MASK = 0x7FFFFFFF
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,25 +81,41 @@ def decode_binary_frame(payload: bytes, *, seq: int) -> StreamFrame:
     )
 
 
-def encode_binary_audio(pcm_bytes: bytes, *, sample_rate: int = 16000) -> bytes:
+def encode_binary_audio(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = 16000,
+    media_playing: bool = False,
+) -> bytes:
     """Pack raw 16-bit LE mono PCM bytes into an 8-byte `SKAU` binary audio packet."""
-    header = struct.pack(AUDIO_HEADER_FMT, AUDIO_MAGIC, max(8000, min(96000, int(sample_rate))))
+    rate_field = max(8000, min(96000, int(sample_rate)))
+    if media_playing:
+        rate_field |= AUDIO_FLAG_MEDIA_PLAYING
+    header = struct.pack(AUDIO_HEADER_FMT, AUDIO_MAGIC, rate_field)
     return header + pcm_bytes
 
 
-def decode_binary_audio(payload: bytes) -> tuple[int, bytes]:
-    """Unpack an 8-byte `SKAU` binary audio packet into (sample_rate, pcm_bytes)."""
+def decode_binary_audio_ex(payload: bytes) -> tuple[int, bool, bytes]:
+    """Unpack an 8-byte `SKAU` binary audio packet into (sample_rate, media_playing, pcm_bytes)."""
     if len(payload) <= AUDIO_HEADER_SIZE:
         raise ValueError(f"Binary audio packet too short ({len(payload)} bytes)")
-    magic, sample_rate = struct.unpack(AUDIO_HEADER_FMT, payload[:AUDIO_HEADER_SIZE])
+    magic, rate_field = struct.unpack(AUDIO_HEADER_FMT, payload[:AUDIO_HEADER_SIZE])
     if magic != AUDIO_MAGIC:
         raise ValueError(f"Invalid binary audio magic: {magic!r}")
+    media_playing = bool(rate_field & AUDIO_FLAG_MEDIA_PLAYING)
+    sample_rate = int(rate_field & AUDIO_SAMPLE_RATE_MASK)
     if not (8000 <= sample_rate <= 96000):
         raise ValueError(f"Invalid audio sample_rate: {sample_rate}")
     pcm_bytes = payload[AUDIO_HEADER_SIZE:]
     if len(pcm_bytes) < 2:
         raise ValueError("Empty PCM audio payload")
-    return int(sample_rate), pcm_bytes
+    return sample_rate, media_playing, pcm_bytes
+
+
+def decode_binary_audio(payload: bytes) -> tuple[int, bytes]:
+    """Unpack an 8-byte `SKAU` binary audio packet into (sample_rate, pcm_bytes)."""
+    sample_rate, _media_playing, pcm_bytes = decode_binary_audio_ex(payload)
+    return sample_rate, pcm_bytes
 
 
 @dataclass(frozen=True, slots=True)

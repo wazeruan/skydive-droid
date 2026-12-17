@@ -71,14 +71,19 @@ object Protocol {
         return buf.array()
     }
 
-    /** Pack raw 16-bit LE mono PCM bytes into an 8-byte big-endian `SKAU` binary audio packet. */
+    /**
+     * Pack raw 16-bit LE mono PCM bytes into an 8-byte big-endian `SKAU` binary audio packet.
+     * Bit 31 of the 4-byte rate header flags `mediaPlaying` (phone video/music active).
+     */
     fun encodeBinaryAudio(
         pcmBytes: ByteArray,
         sampleRate: Int = 16000,
+        mediaPlaying: Boolean = false,
     ): ByteArray {
+        val rateField = sampleRate.coerceIn(8000, 96000) or (if (mediaPlaying) Int.MIN_VALUE else 0)
         val buf = ByteBuffer.allocate(8 + pcmBytes.size).order(ByteOrder.BIG_ENDIAN)
         buf.put(AUDIO_MAGIC)
-        buf.putInt(sampleRate.coerceIn(8000, 96000))
+        buf.putInt(rateField)
         buf.put(pcmBytes)
         return buf.array()
     }

@@ -10,6 +10,7 @@ from skydive_droid.mailbox import (
     AsyncLatestFrameMailbox,
     StreamFrame,
     decode_binary_audio,
+    decode_binary_audio_ex,
     decode_binary_frame,
     encode_binary_audio,
     encode_binary_frame,
@@ -158,3 +159,52 @@ def test_binary_audio_codec_and_websocket_stt() -> None:
             assert t_stop["intent"] == "stop"
             assert s_stop["type"] == "status"
             assert s_stop["state"] == "stopped"
+
+
+def test_media_playing_wake_word_filter() -> None:
+    pcm = b"\x00\x01\x00\xff" * 8000
+    pkt_media = encode_binary_audio(pcm, sample_rate=16000, media_playing=True)
+    sr, media_flag, decoded = decode_binary_audio_ex(pkt_media)
+    assert sr == 16000
+    assert media_flag is True
+    assert decoded == pcm
+
+    mock_stt = MockSTT(
+        [
+            "Welcome back to my YouTube channel guys",
+            "Skydivers jump from planes",
+            "Hey, Skydive, open Chrome",
+        ]
+    )
+    app = create_app(
+        model_client=MockSicoClient(),
+        stt_engine=mock_stt,
+        auth_token="secret-123",
+        action_settle_ms=0.0,
+    )
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/agent?token=secret-123") as ws:
+            ws.receive_json()  # ready
+
+            # Video dialogue while media_playing=True -> ignored (no wake word)
+            ws.send_bytes(encode_binary_audio(pcm, sample_rate=16000, media_playing=True))
+            ignored = ws.receive_json()
+            assert ignored["type"] == "transcript"
+            assert ignored["intent"] == "ignored_media"
+            assert ignored["text"] == ""
+
+            # Partial-word collision ("Skydivers") -> ignored (word boundary required)
+            ws.send_bytes(encode_binary_audio(pcm, sample_rate=16000, media_playing=True))
+            ignored2 = ws.receive_json()
+            assert ignored2["type"] == "transcript"
+            assert ignored2["intent"] == "ignored_media"
+
+            # User says wake word with comma after "Hey," -> stripped & accepted
+            ws.send_bytes(encode_binary_audio(pcm, sample_rate=16000, media_playing=True))
+            accepted = ws.receive_json()
+            status = ws.receive_json()
+            assert accepted["type"] == "transcript"
+            assert accepted["intent"] == "set_goal"
+            assert accepted["text"] == "open Chrome"
+            assert status["type"] == "status"
+            assert status["state"] == "running"
